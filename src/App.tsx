@@ -819,7 +819,7 @@ const StillInAnalytics = ({
   const [useBurmeseDigits, setUseBurmeseDigits] = useState<boolean>(true);
 
   const fmtNum = useCallback((val: number | string) => useBurmeseDigits ? toBurmeseDigits(val) : val, [useBurmeseDigits]);
-  const fmtCountry = useCallback((nat?: string) => siaLanguage === 'MM' ? getBurmeseCountryName(nat) : (nat || '-'), [siaLanguage]);
+  const fmtCountry = useCallback((nat?: string) => (nat ? String(nat).trim() || '-' : '-'), []);
   const fmtVisa = useCallback((visa?: string) => siaLanguage === 'MM' ? getBurmeseVisaType(visa) : (visa || '-'), [siaLanguage]);
 
   // Convert date picker format (YYYY-MM-DD) to millisecond timestamps safely
@@ -1261,8 +1261,7 @@ const StillInAnalytics = ({
     showToast("HTML Report exported successfully!");
   };
 
-  const generateStillInAnalysis = (title: string, type: keyof MovementData) => {
-    const isMM = siaLanguage === 'MM';
+  const getCategoryAnalysisData = useCallback((type: keyof MovementData) => {
     const analysis: Record<string, { label: string; M: number; F: number; T: number }> = {};
     filteredStillInList.forEach(m => {
       const rawVal = (m[type] as string) || 'Unknown';
@@ -1275,6 +1274,41 @@ const StillInAnalytics = ({
 
     const sorted = Object.values(analysis).sort((a, b) => b.T - a.T);
     const total = sorted.reduce((acc, curr) => ({ M: acc.M + curr.M, F: acc.F + curr.F, T: acc.T + curr.T }), { M: 0, F: 0, T: 0 });
+    return { rows: sorted, total };
+  }, [filteredStillInList, fmtCountry, fmtVisa]);
+
+  const printCategorySummary = () => {
+    const isMM = siaLanguage === 'MM';
+    const natData = getCategoryAnalysisData('nat');
+    const visaData = getCategoryAnalysisData('visa');
+    const locData = getCategoryAnalysisData('loc');
+
+    const maleCount = filteredStillInList.filter(m => m.gender === 'M').length;
+    const femaleCount = filteredStillInList.filter(m => m.gender === 'F').length;
+    const totalCount = filteredStillInList.length;
+
+    setActivePrintPreview({
+      title: isMM
+        ? `လက်ရှိနေထိုင်ဆဲ နိုင်ငံခြားသားများ အမျိုးအစားအလိုက် ချုပ်စာရင်း (${startDate || 'စတင်ချိန်မှ'} မှ ${endDate || 'ယနေ့အထိ'})`
+        : `Active Stay Visitors Category Summary (${startDate || 'All Time'} to ${endDate || 'All Time'})`,
+      type: 'SIA_CATEGORY_SUMMARY',
+      data: {
+        nationality: natData,
+        visa: visaData,
+        location: locData,
+        summary: { male: maleCount, female: femaleCount, total: totalCount },
+        startDate: startDate || (isMM ? 'စတင်ချိန်မှ' : 'All Time'),
+        endDate: endDate || (isMM ? 'ယနေ့အထိ' : 'All Time')
+      },
+      meta: { totalCount },
+      siaLanguage,
+      useBurmeseDigits
+    });
+  };
+
+  const generateStillInAnalysis = (title: string, type: keyof MovementData) => {
+    const isMM = siaLanguage === 'MM';
+    const { rows: sorted, total } = getCategoryAnalysisData(type);
 
     const displayTitle = type === 'nat' 
       ? (isMM ? '၁။ နိုင်ငံအလိုက် နေထိုင်သူများ ခွဲခြားမှု' : title)
@@ -1474,13 +1508,7 @@ const StillInAnalytics = ({
           <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2 mb-1 no-print">
             <h3 className="text-xs sm:text-sm font-black text-slate-500 uppercase tracking-wider">Live Staying Visitors Categorization</h3>
             <button 
-              onClick={() => {
-                setActivePrintPreview({
-                  title: `Active Stay Inbound Visitors Analytics (${startDate || 'All Time'} to ${endDate || 'All Time'})`,
-                  type: 'STILL_IN_ANALYTICS',
-                  data: filteredStillInList
-                });
-              }} 
+              onClick={printCategorySummary} 
               className="btn bg-gray-900 text-white hover:bg-black uppercase text-[11px] sm:text-xs px-3 sm:px-4 py-2 flex items-center justify-center gap-2 shadow-sm w-full sm:w-auto"
             >
               <Printer size={14} /> Print Category Summary
@@ -5925,6 +5953,234 @@ const mergeByUniqueKey = <T extends Record<string, any>>(localArr: T[], remoteAr
   return Array.from(map.values());
 };
 
+const renderSiaCategorySummaryContent = (preview: any) => {
+  const isMM = preview?.siaLanguage === 'MM';
+  const useBurmese = Boolean(preview?.useBurmeseDigits);
+  const fNum = (v: number | string) => (useBurmese ? toBurmeseDigits(v) : v);
+  const data = preview?.data || {};
+  const summary = data.summary || { male: 0, female: 0, total: 0 };
+
+  const sections: Array<{
+    title: string;
+    colLabel: string;
+    rows: Array<{ label: string; M: number; F: number; T: number }>;
+    total: { M: number; F: number; T: number };
+  }> = [
+    {
+      title: isMM ? '၁။ နိုင်ငံအလိုက် နေထိုင်သူများ ခွဲခြားမှု' : '1. Analysis by Nationality',
+      colLabel: isMM ? 'နိုင်ငံသား / အမျိုးအစား' : 'Nationality',
+      rows: data.nationality?.rows || [],
+      total: data.nationality?.total || { M: 0, F: 0, T: 0 }
+    },
+    {
+      title: isMM ? '၂။ ဗီဇာအမျိုးအစားအလိုက် ခွဲခြားမှု' : '2. Analysis by Visa Type',
+      colLabel: isMM ? 'ဗီဇာအမျိုးအစား' : 'Visa Type',
+      rows: data.visa?.rows || [],
+      total: data.visa?.total || { M: 0, F: 0, T: 0 }
+    },
+    {
+      title: isMM ? '၃။ လက်ရှိနေထိုင်ရာ လိပ်စာအလိုက် ခွဲခြားမှု' : '3. Analysis by Current Location',
+      colLabel: isMM ? 'လက်ရှိနေထိုင်ရာ လိပ်စာ' : 'Current Location',
+      rows: data.location?.rows || [],
+      total: data.location?.total || { M: 0, F: 0, T: 0 }
+    }
+  ];
+
+  return (
+    <div className="space-y-6 font-pyidaungsu text-black">
+      <div className="grid grid-cols-3 gap-3 border border-black rounded-lg p-3 bg-slate-50 text-center">
+        <div>
+          <div className="text-[9px] font-black uppercase text-slate-600">{isMM ? 'ကျား (နေထိုင်ဆဲ)' : 'MALE STILL IN'}</div>
+          <div className="text-base font-black text-blue-800">{fNum(summary.male)}</div>
+        </div>
+        <div className="border-x border-slate-300">
+          <div className="text-[9px] font-black uppercase text-slate-600">{isMM ? 'မ (နေထိုင်ဆဲ)' : 'FEMALE STILL IN'}</div>
+          <div className="text-base font-black text-pink-800">{fNum(summary.female)}</div>
+        </div>
+        <div>
+          <div className="text-[9px] font-black uppercase text-slate-600">{isMM ? 'စုစုပေါင်း နေထိုင်ဆဲ' : 'TOTAL STILL IN'}</div>
+          <div className="text-base font-black text-indigo-950">{fNum(summary.total)}</div>
+        </div>
+      </div>
+
+      {sections.map((sec, sIdx) => (
+        <div key={sIdx} className="space-y-2">
+          <h3 className="text-xs font-black uppercase text-slate-900 border-b border-black pb-1">{sec.title}</h3>
+          <div className="border border-black rounded overflow-hidden">
+            <table className="w-full text-left text-[10px] border-collapse">
+              <thead>
+                <tr className="bg-slate-100 uppercase text-[9px] font-black border-b border-black">
+                  <th className="p-1.5 border-r border-black text-center w-10">{isMM ? 'စဉ်' : '#'}</th>
+                  <th className="p-1.5 border-r border-black">{sec.colLabel}</th>
+                  <th className="p-1.5 border-r border-black text-center w-16">{isMM ? 'ကျား' : 'M'}</th>
+                  <th className="p-1.5 border-r border-black text-center w-16">{isMM ? 'မ' : 'F'}</th>
+                  <th className="p-1.5 text-center w-20">{isMM ? 'စုစုပေါင်း' : 'Total'}</th>
+                </tr>
+              </thead>
+              <tbody>
+                {sec.rows.length === 0 ? (
+                  <tr>
+                    <td colSpan={5} className="p-3 text-center text-slate-500 italic">
+                      {isMM ? 'ရွေးချယ်ထားသော ရက်စွဲတွင် မှတ်တမ်းမရှိပါ။' : 'No records in selected range.'}
+                    </td>
+                  </tr>
+                ) : (
+                  sec.rows.map((row, idx) => (
+                    <tr key={idx} className="border-b border-slate-300">
+                      <td className="p-1.5 border-r border-black text-center font-bold">{fNum(idx + 1)}</td>
+                      <td className="p-1.5 border-r border-black font-bold text-slate-900">{row.label}</td>
+                      <td className="p-1.5 border-r border-black text-center font-bold">{fNum(row.M)}</td>
+                      <td className="p-1.5 border-r border-black text-center font-bold">{fNum(row.F)}</td>
+                      <td className="p-1.5 text-center font-black">{fNum(row.T)}</td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+              <tfoot>
+                <tr className="bg-slate-200 font-black border-t border-black">
+                  <td colSpan={2} className="p-1.5 border-r border-black">{isMM ? 'စုစုပေါင်း (TOTAL)' : 'TOTAL'}</td>
+                  <td className="p-1.5 border-r border-black text-center">{fNum(sec.total.M)}</td>
+                  <td className="p-1.5 border-r border-black text-center">{fNum(sec.total.F)}</td>
+                  <td className="p-1.5 text-center">{fNum(sec.total.T)}</td>
+                </tr>
+              </tfoot>
+            </table>
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+};
+
+const renderSiaNationalityTableContent = (rows: any[], siaLanguage?: 'EN' | 'MM', useBurmeseDigits?: boolean) => {
+  const isMM = siaLanguage === 'MM';
+  const fNum = (v: number | string) => (useBurmeseDigits ? toBurmeseDigits(v) : v);
+  const fCountry = (nat?: string) => (nat ? String(nat).trim() || '-' : '-');
+  const totals = (rows || []).reduce(
+    (acc, r) => ({
+      inCount: acc.inCount + (r.inCount ?? r.in ?? 0),
+      outCount: acc.outCount + (r.outCount ?? r.out ?? 0),
+      net: acc.net + (r.net ?? 0),
+      total: acc.total + (r.total ?? (r.inCount ?? 0) + (r.outCount ?? 0))
+    }),
+    { inCount: 0, outCount: 0, net: 0, total: 0 }
+  );
+
+  return (
+    <div className="border border-black rounded overflow-hidden font-pyidaungsu">
+      <table className="w-full text-left text-[10px] border-collapse">
+        <thead>
+          <tr className="bg-slate-100 uppercase text-[9px] font-black border-b border-black">
+            <th className="p-1.5 border-r border-black text-center w-10">{isMM ? 'စဉ်' : 'No.'}</th>
+            <th className="p-1.5 border-r border-black">{isMM ? 'နိုင်ငံအမည် / နိုင်ငံသား' : 'Nationality'}</th>
+            <th className="p-1.5 border-r border-black text-center">{isMM ? 'ဝင်ရောက်သူ (IN)' : 'Inbound (IN)'}</th>
+            <th className="p-1.5 border-r border-black text-center">{isMM ? 'ထွက်ခွာသူ (OUT)' : 'Outbound (OUT)'}</th>
+            <th className="p-1.5 border-r border-black text-center">{isMM ? 'နေထိုင်ဆဲ (Net)' : 'Net Staying'}</th>
+            <th className="p-1.5 text-center">{isMM ? 'စုစုပေါင်း' : 'Total'}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {(rows || []).length === 0 ? (
+            <tr>
+              <td colSpan={6} className="p-3 text-center text-slate-500 italic">
+                {isMM ? 'မှတ်တမ်းမရှိပါ။' : 'No matching records logged.'}
+              </td>
+            </tr>
+          ) : (
+            rows.map((r: any, idx: number) => {
+              const inVal = r.inCount ?? r.in ?? 0;
+              const outVal = r.outCount ?? r.out ?? 0;
+              const netVal = r.net ?? (inVal - outVal);
+              const totVal = r.total ?? (inVal + outVal);
+              return (
+                <tr key={idx} className="border-b border-slate-300">
+                  <td className="p-1.5 border-r border-black text-center font-bold">{fNum(idx + 1)}</td>
+                  <td className="p-1.5 border-r border-black font-extrabold text-slate-900 uppercase">{fCountry(r.nationality || r.country)}</td>
+                  <td className="p-1.5 border-r border-black text-center font-bold text-emerald-800">{fNum(inVal)}</td>
+                  <td className="p-1.5 border-r border-black text-center font-bold text-orange-800">{fNum(outVal)}</td>
+                  <td className="p-1.5 border-r border-black text-center font-black">{netVal > 0 ? `+${fNum(netVal)}` : fNum(netVal)}</td>
+                  <td className="p-1.5 text-center font-black">{fNum(totVal)}</td>
+                </tr>
+              );
+            })
+          )}
+        </tbody>
+        <tfoot>
+          <tr className="bg-slate-200 font-black border-t border-black">
+            <td colSpan={2} className="p-1.5 border-r border-black">{isMM ? 'စုစုပေါင်း (TOTAL)' : 'TOTAL'}</td>
+            <td className="p-1.5 border-r border-black text-center">{fNum(totals.inCount)}</td>
+            <td className="p-1.5 border-r border-black text-center">{fNum(totals.outCount)}</td>
+            <td className="p-1.5 border-r border-black text-center">{totals.net > 0 ? `+${fNum(totals.net)}` : fNum(totals.net)}</td>
+            <td className="p-1.5 text-center">{fNum(totals.total)}</td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  );
+};
+
+const renderSiaVisaTableContent = (rows: any[], siaLanguage?: 'EN' | 'MM', useBurmeseDigits?: boolean) => {
+  const isMM = siaLanguage === 'MM';
+  const fNum = (v: number | string) => (useBurmeseDigits ? toBurmeseDigits(v) : v);
+  const fVisa = (visa?: string) => (isMM ? getBurmeseVisaType(visa) : (visa || '-'));
+  const totals = (rows || []).reduce(
+    (acc, r) => ({
+      inCount: acc.inCount + (r.inCount ?? r.in ?? 0),
+      outCount: acc.outCount + (r.outCount ?? r.out ?? 0),
+      total: acc.total + (r.total ?? (r.inCount ?? 0) + (r.outCount ?? 0))
+    }),
+    { inCount: 0, outCount: 0, total: 0 }
+  );
+
+  return (
+    <div className="border border-black rounded overflow-hidden font-pyidaungsu">
+      <table className="w-full text-left text-[10px] border-collapse">
+        <thead>
+          <tr className="bg-slate-100 uppercase text-[9px] font-black border-b border-black">
+            <th className="p-1.5 border-r border-black text-center w-10">{isMM ? 'စဉ်' : 'No.'}</th>
+            <th className="p-1.5 border-r border-black">{isMM ? 'ဗီဇာ အမျိုးအစား' : 'Visa Type'}</th>
+            <th className="p-1.5 border-r border-black text-center">{isMM ? 'ဝင်ရောက်သူ (IN)' : 'Inbound (IN)'}</th>
+            <th className="p-1.5 border-r border-black text-center">{isMM ? 'ထွက်ခွာသူ (OUT)' : 'Outbound (OUT)'}</th>
+            <th className="p-1.5 text-center">{isMM ? 'စုစုပေါင်း' : 'Total'}</th>
+          </tr>
+        </thead>
+        <tbody>
+          {(rows || []).length === 0 ? (
+            <tr>
+              <td colSpan={5} className="p-3 text-center text-slate-500 italic">
+                {isMM ? 'မှတ်တမ်းမရှိပါ။' : 'No matching records logged.'}
+              </td>
+            </tr>
+          ) : (
+            rows.map((r: any, idx: number) => {
+              const inVal = r.inCount ?? r.in ?? 0;
+              const outVal = r.outCount ?? r.out ?? 0;
+              const totVal = r.total ?? (inVal + outVal);
+              return (
+                <tr key={idx} className="border-b border-slate-300">
+                  <td className="p-1.5 border-r border-black text-center font-bold">{fNum(idx + 1)}</td>
+                  <td className="p-1.5 border-r border-black font-extrabold text-slate-900 uppercase">{fVisa(r.visaType)}</td>
+                  <td className="p-1.5 border-r border-black text-center font-bold text-emerald-800">{fNum(inVal)}</td>
+                  <td className="p-1.5 border-r border-black text-center font-bold text-orange-800">{fNum(outVal)}</td>
+                  <td className="p-1.5 text-center font-black">{fNum(totVal)}</td>
+                </tr>
+              );
+            })
+          )}
+        </tbody>
+        <tfoot>
+          <tr className="bg-slate-200 font-black border-t border-black">
+            <td colSpan={2} className="p-1.5 border-r border-black">{isMM ? 'စုစုပေါင်း (TOTAL)' : 'TOTAL'}</td>
+            <td className="p-1.5 border-r border-black text-center">{fNum(totals.inCount)}</td>
+            <td className="p-1.5 border-r border-black text-center">{fNum(totals.outCount)}</td>
+            <td className="p-1.5 text-center">{fNum(totals.total)}</td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  );
+};
+
 export default function App() {
     const [isQuotaExhausted, setIsQuotaExhausted] = useState<boolean>(() => getIsQuotaExhausted());
     const [isAutoSyncing, setIsAutoSyncing] = useState<boolean>(false);
@@ -6926,17 +7182,69 @@ export default function App() {
 
     const [activePrintPreview, setActivePrintPreview] = useState<{
       title: string;
-      type: 'CO_LTD_PENDING' | 'OTHERS_PENDING' | 'CHECKED_HISTORY' | 'DAILY_REPORT' | 'STILL_IN_ANALYTICS' | 'DOSSIER';
-      data: any[];
+      type:
+        | 'CO_LTD_PENDING'
+        | 'OTHERS_PENDING'
+        | 'CHECKED_HISTORY'
+        | 'DAILY_REPORT'
+        | 'STILL_IN_ANALYTICS'
+        | 'DOSSIER'
+        | 'SIA_CATEGORY_SUMMARY'
+        | 'SIA_NATIONALITY_REPORT'
+        | 'SIA_VISA_REPORT'
+        | 'SIA_FULL_REPORT'
+        | 'TELEGRAPH_REPORT';
+      data: any;
+      meta?: any;
+      siaLanguage?: 'EN' | 'MM';
+      useBurmeseDigits?: boolean;
     } | null>(null);
+
+    const clearActivePrintTempArea = useCallback(() => {
+      const printArea = document.getElementById('temp-print-area');
+      if (printArea && printArea.dataset.source === 'activePrintPreview') {
+        printArea.innerHTML = '';
+        printArea.classList.remove('hidden', 'print:block');
+        delete printArea.dataset.source;
+      }
+    }, []);
+
+    const printActivePreviewNow = useCallback(() => {
+      const sourceEl = document.getElementById('app-active-print-source');
+      if (sourceEl) {
+        let printArea = document.getElementById('temp-print-area');
+        if (!printArea) {
+          printArea = document.createElement('div');
+          printArea.id = 'temp-print-area';
+          document.body.appendChild(printArea);
+        }
+        printArea.innerHTML = '';
+        printArea.dataset.source = 'activePrintPreview';
+        printArea.classList.add('hidden', 'print:block');
+
+        const styleEl = document.createElement('style');
+        styleEl.innerHTML = `@media print { @page { size: A4 portrait; margin: 0.5in; } }`;
+
+        const clone = sourceEl.cloneNode(true) as HTMLElement;
+        clone.removeAttribute('id');
+        clone.classList.remove('hidden');
+        clone.style.display = 'block';
+        clone.style.visibility = 'visible';
+
+        printArea.appendChild(styleEl);
+        printArea.appendChild(clone);
+      }
+      window.focus();
+      window.print();
+    }, []);
 
     useEffect(() => {
       if (activePrintPreview) {
         const triggerPrint = () => {
-          window.focus();
-          window.print();
+          printActivePreviewNow();
         };
         const handleAfterPrint = () => {
+          clearActivePrintTempArea();
           setActivePrintPreview(null);
         };
         const timer = setTimeout(triggerPrint, 350);
@@ -6944,9 +7252,10 @@ export default function App() {
         return () => {
           clearTimeout(timer);
           window.removeEventListener('afterprint', handleAfterPrint);
+          clearActivePrintTempArea();
         };
       }
-    }, [activePrintPreview]);
+    }, [activePrintPreview, printActivePreviewNow, clearActivePrintTempArea]);
 
     // Debounced automatic background sync to Cloud Firestore when local state changes (3000ms debounce)
     useEffect(() => {
@@ -10916,19 +11225,22 @@ export default function App() {
               <div>
                 <h3 className="font-black text-sm uppercase tracking-wide">Interactive Visual Print Preview</h3>
                 <p className="text-[10px] text-slate-400 font-bold uppercase tracking-wider mt-0.5">
-                  Type: {activePrintPreview.type} • Entries Check Count: {activePrintPreview.data.length}
+                  Type: {activePrintPreview.type} • Entries Check Count: {Array.isArray(activePrintPreview.data) ? activePrintPreview.data.length : (activePrintPreview.meta?.totalCount ?? activePrintPreview.data?.summary?.total ?? activePrintPreview.data?.nationalityList?.length ?? 0)}
                 </p>
               </div>
             </div>
             <div className="flex items-center gap-2.5">
               <button
-                onClick={() => { window.focus(); window.print(); }}
+                onClick={printActivePreviewNow}
                 className="btn bg-indigo-600 text-white hover:bg-indigo-700 font-extrabold text-[11px] uppercase tracking-wider px-5 py-2.5 rounded-xl shadow-md transition-all flex items-center gap-2"
               >
                 <Printer size={13} /> CONFIRM & PRINT
               </button>
               <button
-                onClick={() => setActivePrintPreview(null)}
+                onClick={() => {
+                  clearActivePrintTempArea();
+                  setActivePrintPreview(null);
+                }}
                 className="btn bg-slate-800 text-slate-300 hover:bg-slate-700 font-extrabold text-[11px] uppercase tracking-wider px-5 py-2.5 rounded-xl border border-slate-700 transition-all"
               >
                 CLOSE PREVIEW
@@ -11040,14 +11352,14 @@ export default function App() {
                           </td>
                           <td className="p-1.5 border border-gray-450 text-gray-700 uppercase font-bold">{r.nat}</td>
                           <td className="p-1.5 border border-gray-455 leading-tight">
-                            <div className="font-bold text-gray-900">{r.loc}</div>
+                            <div className="font-bold text-gray-900">{r.loc || 'N/A'}</div>
                             {r.stayDescription && <div className="text-[8px] text-gray-500 italic mt-0.5">🏡 Depth: {r.stayDescription}</div>}
                           </td>
                           <td className="p-1.5 border border-gray-450 font-mono text-[9px] text-gray-800">
                             <div>{r.start} to {r.end}</div>
                           </td>
                           <td className="p-1.5 border border-gray-450 text-center leading-tight">
-                            <span className="font-extrabold font-mono text-indigo-700 block">{getLiveRemainingDays(r.end)} Days</span>
+                            <span className="font-extrabold font-mono text-indigo-700 block">{getLiveRemainingDays(r.end)}</span>
                             <span className="text-[7px] text-slate-400 font-semibold uppercase">Allowed: {r.allowed || 'N/A'}</span>
                           </td>
                         </tr>
@@ -11196,112 +11508,34 @@ export default function App() {
                 </div>
               )}
 
+              {activePrintPreview.type === 'SIA_CATEGORY_SUMMARY' && renderSiaCategorySummaryContent(activePrintPreview)}
+
               {activePrintPreview.type === 'SIA_NATIONALITY_REPORT' && (
                 <div className="space-y-4">
-                  <div className="border border-slate-200 rounded-xl overflow-hidden">
-                    <table className="w-full text-left text-[9px] border-collapse">
-                      <thead>
-                        <tr className="bg-slate-50 uppercase text-[8px] font-black border-b border-slate-250">
-                          <th className="p-2 border-r border-slate-250 text-center w-12">No.</th>
-                          <th className="p-2 border-r border-slate-250">Nationality</th>
-                          <th className="p-2 border-r border-slate-250 text-center">Inbound (IN)</th>
-                          <th className="p-2 text-center">Outbound (OUT)</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {activePrintPreview.data.map((r: any, idx: number) => (
-                          <tr key={idx} className="border-b border-slate-200 hover:bg-slate-50/55">
-                            <td className="p-2 border-r border-slate-200 text-center font-bold">{idx + 1}</td>
-                            <td className="p-2 border-r border-slate-200 font-extrabold text-slate-800 uppercase">{r.country}</td>
-                            <td className="p-2 border-r border-slate-200 text-center font-bold text-emerald-700">{r.in}</td>
-                            <td className="p-2 text-center font-bold text-orange-700">{r.out}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  {renderSiaNationalityTableContent(activePrintPreview.data, activePrintPreview.siaLanguage, activePrintPreview.useBurmeseDigits)}
                 </div>
               )}
 
               {activePrintPreview.type === 'SIA_VISA_REPORT' && (
                 <div className="space-y-4">
-                  <div className="border border-slate-200 rounded-xl overflow-hidden">
-                    <table className="w-full text-left text-[9px] border-collapse">
-                      <thead>
-                        <tr className="bg-slate-50 uppercase text-[8px] font-black border-b border-slate-250">
-                          <th className="p-2 border-r border-slate-250 text-center w-12">No.</th>
-                          <th className="p-2 border-r border-slate-250">Visa Type</th>
-                          <th className="p-2 border-r border-slate-250 text-center">Inbound (IN)</th>
-                          <th className="p-2 text-center">Outbound (OUT)</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {activePrintPreview.data.map((r: any, idx: number) => (
-                          <tr key={idx} className="border-b border-slate-200 hover:bg-slate-50/55">
-                            <td className="p-2 border-r border-slate-200 text-center font-bold">{idx + 1}</td>
-                            <td className="p-2 border-r border-slate-200 font-extrabold text-slate-800 uppercase">{r.visaType}</td>
-                            <td className="p-2 border-r border-slate-200 text-center font-bold text-emerald-700">{r.in}</td>
-                            <td className="p-2 text-center font-bold text-orange-700">{r.out}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  {renderSiaVisaTableContent(activePrintPreview.data, activePrintPreview.siaLanguage, activePrintPreview.useBurmeseDigits)}
                 </div>
               )}
 
               {activePrintPreview.type === 'SIA_FULL_REPORT' && (
                 <div className="space-y-8">
                   <div>
-                    <h3 className="text-xs font-black uppercase text-indigo-950 mb-2 border-b pb-1">1. Nationality Inflow & Outflow</h3>
-                    <div className="border border-slate-200 rounded-xl overflow-hidden">
-                      <table className="w-full text-left text-[9px] border-collapse">
-                        <thead>
-                          <tr className="bg-slate-50 uppercase text-[8px] font-black border-b border-slate-250">
-                            <th className="p-2 border-r border-slate-250 text-center w-12">No.</th>
-                            <th className="p-2 border-r border-slate-250">Nationality</th>
-                            <th className="p-2 border-r border-slate-250 text-center">Inbound (IN)</th>
-                            <th className="p-2 text-center">Outbound (OUT)</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {activePrintPreview.data.nationalityList.map((r: any, idx: number) => (
-                            <tr key={idx} className="border-b border-slate-200 hover:bg-slate-50/55">
-                              <td className="p-2 border-r border-slate-200 text-center font-bold">{idx + 1}</td>
-                              <td className="p-2 border-r border-slate-200 font-extrabold text-slate-800 uppercase">{r.country}</td>
-                              <td className="p-2 border-r border-slate-200 text-center font-bold text-emerald-700">{r.in}</td>
-                              <td className="p-2 text-center font-bold text-orange-700">{r.out}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
+                    <h3 className="text-xs font-black uppercase text-indigo-950 mb-2 border-b pb-1">
+                      {activePrintPreview.siaLanguage === 'MM' ? '၁။ နိုင်ငံအလိုက် ဝင်ရောက်/ထွက်ခွာမှု စာရင်းအင်း' : '1. Nationality Inflow & Outflow'}
+                    </h3>
+                    {renderSiaNationalityTableContent(activePrintPreview.data?.nationalityList || [], activePrintPreview.siaLanguage, activePrintPreview.useBurmeseDigits)}
                   </div>
 
                   <div>
-                    <h3 className="text-xs font-black uppercase text-indigo-950 mb-2 border-b pb-1">2. Visa Type Distribution</h3>
-                    <div className="border border-slate-200 rounded-xl overflow-hidden">
-                      <table className="w-full text-left text-[9px] border-collapse">
-                        <thead>
-                          <tr className="bg-slate-50 uppercase text-[8px] font-black border-b border-slate-250">
-                            <th className="p-2 border-r border-slate-250 text-center w-12">No.</th>
-                            <th className="p-2 border-r border-slate-250">Visa Type</th>
-                            <th className="p-2 border-r border-slate-250 text-center">Inbound (IN)</th>
-                            <th className="p-2 text-center">Outbound (OUT)</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {activePrintPreview.data.visaList.map((r: any, idx: number) => (
-                            <tr key={idx} className="border-b border-slate-200 hover:bg-slate-50/55">
-                              <td className="p-2 border-r border-slate-200 text-center font-bold">{idx + 1}</td>
-                              <td className="p-2 border-r border-slate-200 font-extrabold text-slate-800 uppercase">{r.visaType}</td>
-                              <td className="p-2 border-r border-slate-200 text-center font-bold text-emerald-700">{r.in}</td>
-                              <td className="p-2 text-center font-bold text-orange-700">{r.out}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
+                    <h3 className="text-xs font-black uppercase text-indigo-950 mb-2 border-b pb-1">
+                      {activePrintPreview.siaLanguage === 'MM' ? '၂။ ဗီဇာ အမျိုးအစားအလိုက် ခွဲခြားမှု စာရင်းအင်း' : '2. Visa Type Distribution'}
+                    </h3>
+                    {renderSiaVisaTableContent(activePrintPreview.data?.visaList || [], activePrintPreview.siaLanguage, activePrintPreview.useBurmeseDigits)}
                   </div>
                 </div>
               )}
@@ -11519,7 +11753,7 @@ export default function App() {
 
     {/* Standard Hidden Print Layout (Used for direct printing) */}
     {activePrintPreview && (
-      <div className="hidden print:block bg-white p-8 text-black min-h-screen w-full text-xs font-sans print-content leading-relaxed">
+      <div id="app-active-print-source" className="hidden print:block bg-white p-8 text-black min-h-screen w-full text-xs font-sans print-content leading-relaxed">
             
             {activePrintPreview.type === 'DAILY_REPORT' && (
               <div>
@@ -11603,13 +11837,13 @@ export default function App() {
                         <td className="p-1.5 border border-gray-450 leading-tight">
                           <div className="font-bold text-gray-800">{r.loc || 'N/A'}</div>
                           {(() => {
-                            const addressDesc = masterData.find(m => m.type === 'Stay' && m.name.toLowerCase() === r.loc.toLowerCase())?.linkedValue || r.stayDescription;
+                            const addressDesc = masterData.find(m => m.type === 'Stay' && m.name.toLowerCase() === (r.loc || '').toLowerCase())?.linkedValue || r.stayDescription;
                             return addressDesc ? <div className="text-[8px] text-gray-500 italic mt-0.5">🏡 Detail: {addressDesc}</div> : null;
                           })()}
                         </td>
                         <td className="p-1.5 border border-gray-450 leading-tight">
                           <div>{r.start} ➔ {r.end}</div>
-                          <div className="text-[9px] text-[#2C6CB0] font-bold mt-1 uppercase">Rem: {getLiveRemainingDays(r.end)} Days ({r.days || 'N/A'} total days)</div>
+                          <div className="text-[9px] text-[#2C6CB0] font-bold mt-1 uppercase">Rem: {getLiveRemainingDays(r.end)} ({r.allowed || 'N/A'} total days)</div>
                         </td>
                       </tr>
                     ))}
@@ -11931,128 +12165,71 @@ export default function App() {
               </div>
             )}
 
-            {activePrintPreview.type === 'SIA_NATIONALITY_REPORT' && (
+            {activePrintPreview.type === 'SIA_CATEGORY_SUMMARY' && (
               <div className="space-y-4">
-                <div className="text-center space-y-2 mb-8 border-b-2 border-black pb-4">
+                <div className="text-center space-y-2 mb-6 border-b-2 border-black pb-4">
                   <h1 className="text-sm font-black uppercase tracking-wider text-slate-800">Second Division, Department of Immigration (Myeik)</h1>
                   <h2 className="text-md font-extrabold uppercase tracking-tight text-indigo-950">STATISTICAL INVESTIGATION ANALYSIS (SIA)</h2>
-                  <p className="text-[10px] font-bold text-gray-600 uppercase tracking-widest">{activePrintPreview.title}</p>
+                  <p className="text-[10px] font-bold text-gray-700 uppercase tracking-widest font-pyidaungsu">{activePrintPreview.title}</p>
+                  <p className="text-[9px] text-gray-500 font-mono uppercase tracking-wide">
+                    SYSTEM REGISTER COPY • TIMESTAMP: {new Date().toLocaleString()}
+                  </p>
                 </div>
-                <div className="border border-black rounded-xl overflow-hidden">
-                  <table className="w-full text-left text-[9px] border-collapse">
-                    <thead>
-                      <tr className="bg-slate-50 uppercase text-[8px] font-black border-b border-black">
-                        <th className="p-2 border-r border-black text-center w-12">No.</th>
-                        <th className="p-2 border-r border-black">Nationality</th>
-                        <th className="p-2 border-r border-black text-center">Inbound (IN)</th>
-                        <th className="p-2 text-center">Outbound (OUT)</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activePrintPreview.data.map((r: any, idx: number) => (
-                        <tr key={idx} className="border-b border-black">
-                          <td className="p-2 border-r border-black text-center font-bold">{idx + 1}</td>
-                          <td className="p-2 border-r border-black font-extrabold text-slate-800 uppercase">{r.country}</td>
-                          <td className="p-2 border-r border-black text-center font-bold text-emerald-700">{r.in}</td>
-                          <td className="p-2 text-center font-bold text-orange-700">{r.out}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                {renderSiaCategorySummaryContent(activePrintPreview)}
+              </div>
+            )}
+
+            {activePrintPreview.type === 'SIA_NATIONALITY_REPORT' && (
+              <div className="space-y-4">
+                <div className="text-center space-y-2 mb-6 border-b-2 border-black pb-4">
+                  <h1 className="text-sm font-black uppercase tracking-wider text-slate-800">Second Division, Department of Immigration (Myeik)</h1>
+                  <h2 className="text-md font-extrabold uppercase tracking-tight text-indigo-950">STATISTICAL INVESTIGATION ANALYSIS (SIA)</h2>
+                  <p className="text-[10px] font-bold text-gray-700 uppercase tracking-widest font-pyidaungsu">{activePrintPreview.title}</p>
+                  <p className="text-[9px] text-gray-500 font-mono uppercase tracking-wide">
+                    SYSTEM REGISTER COPY • TIMESTAMP: {new Date().toLocaleString()}
+                  </p>
                 </div>
+                {renderSiaNationalityTableContent(activePrintPreview.data, activePrintPreview.siaLanguage, activePrintPreview.useBurmeseDigits)}
               </div>
             )}
 
             {activePrintPreview.type === 'SIA_VISA_REPORT' && (
               <div className="space-y-4">
-                <div className="text-center space-y-2 mb-8 border-b-2 border-black pb-4">
+                <div className="text-center space-y-2 mb-6 border-b-2 border-black pb-4">
                   <h1 className="text-sm font-black uppercase tracking-wider text-slate-800">Second Division, Department of Immigration (Myeik)</h1>
                   <h2 className="text-md font-extrabold uppercase tracking-tight text-indigo-950">STATISTICAL INVESTIGATION ANALYSIS (SIA)</h2>
-                  <p className="text-[10px] font-bold text-gray-600 uppercase tracking-widest">{activePrintPreview.title}</p>
+                  <p className="text-[10px] font-bold text-gray-700 uppercase tracking-widest font-pyidaungsu">{activePrintPreview.title}</p>
+                  <p className="text-[9px] text-gray-500 font-mono uppercase tracking-wide">
+                    SYSTEM REGISTER COPY • TIMESTAMP: {new Date().toLocaleString()}
+                  </p>
                 </div>
-                <div className="border border-black rounded-xl overflow-hidden">
-                  <table className="w-full text-left text-[9px] border-collapse">
-                    <thead>
-                      <tr className="bg-slate-50 uppercase text-[8px] font-black border-b border-black">
-                        <th className="p-2 border-r border-black text-center w-12">No.</th>
-                        <th className="p-2 border-r border-black">Visa Type</th>
-                        <th className="p-2 border-r border-black text-center">Inbound (IN)</th>
-                        <th className="p-2 text-center">Outbound (OUT)</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activePrintPreview.data.map((r: any, idx: number) => (
-                        <tr key={idx} className="border-b border-black">
-                          <td className="p-2 border-r border-black text-center font-bold">{idx + 1}</td>
-                          <td className="p-2 border-r border-black font-extrabold text-slate-800 uppercase">{r.visaType}</td>
-                          <td className="p-2 border-r border-black text-center font-bold text-emerald-700">{r.in}</td>
-                          <td className="p-2 text-center font-bold text-orange-700">{r.out}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
+                {renderSiaVisaTableContent(activePrintPreview.data, activePrintPreview.siaLanguage, activePrintPreview.useBurmeseDigits)}
               </div>
             )}
 
             {activePrintPreview.type === 'SIA_FULL_REPORT' && (
               <div className="space-y-8">
-                <div className="text-center space-y-2 mb-8 border-b-2 border-black pb-4">
+                <div className="text-center space-y-2 mb-6 border-b-2 border-black pb-4">
                   <h1 className="text-sm font-black uppercase tracking-wider text-slate-800">Second Division, Department of Immigration (Myeik)</h1>
                   <h2 className="text-md font-extrabold uppercase tracking-tight text-indigo-950">STATISTICAL INVESTIGATION ANALYSIS (SIA)</h2>
-                  <p className="text-[10px] font-bold text-gray-600 uppercase tracking-widest">{activePrintPreview.title}</p>
-                </div>
-                
-                <div>
-                  <h3 className="text-xs font-black uppercase text-indigo-950 mb-2 border-b pb-1">1. Nationality Inflow & Outflow</h3>
-                  <div className="border border-black rounded-xl overflow-hidden">
-                    <table className="w-full text-left text-[9px] border-collapse">
-                      <thead>
-                        <tr className="bg-slate-50 uppercase text-[8px] font-black border-b border-black">
-                          <th className="p-2 border-r border-black text-center w-12">No.</th>
-                          <th className="p-2 border-r border-black">Nationality</th>
-                          <th className="p-2 border-r border-black text-center">Inbound (IN)</th>
-                          <th className="p-2 text-center">Outbound (OUT)</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {activePrintPreview.data.nationalityList.map((r: any, idx: number) => (
-                          <tr key={idx} className="border-b border-black">
-                            <td className="p-2 border-r border-black text-center font-bold">{idx + 1}</td>
-                            <td className="p-2 border-r border-black font-extrabold text-slate-800 uppercase">{r.country}</td>
-                            <td className="p-2 border-r border-black text-center font-bold text-emerald-700">{r.in}</td>
-                            <td className="p-2 text-center font-bold text-orange-700">{r.out}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <p className="text-[10px] font-bold text-gray-700 uppercase tracking-widest font-pyidaungsu">{activePrintPreview.title}</p>
+                  <p className="text-[9px] text-gray-500 font-mono uppercase tracking-wide">
+                    SYSTEM REGISTER COPY • TIMESTAMP: {new Date().toLocaleString()}
+                  </p>
                 </div>
 
                 <div>
-                  <h3 className="text-xs font-black uppercase text-indigo-950 mb-2 border-b pb-1">2. Visa Type Distribution</h3>
-                  <div className="border border-black rounded-xl overflow-hidden">
-                    <table className="w-full text-left text-[9px] border-collapse">
-                      <thead>
-                        <tr className="bg-slate-50 uppercase text-[8px] font-black border-b border-black">
-                          <th className="p-2 border-r border-black text-center w-12">No.</th>
-                          <th className="p-2 border-r border-black">Visa Type</th>
-                          <th className="p-2 border-r border-black text-center">Inbound (IN)</th>
-                          <th className="p-2 text-center">Outbound (OUT)</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {activePrintPreview.data.visaList.map((r: any, idx: number) => (
-                          <tr key={idx} className="border-b border-black">
-                            <td className="p-2 border-r border-black text-center font-bold">{idx + 1}</td>
-                            <td className="p-2 border-r border-black font-extrabold text-slate-800 uppercase">{r.visaType}</td>
-                            <td className="p-2 border-r border-black text-center font-bold text-emerald-700">{r.in}</td>
-                            <td className="p-2 text-center font-bold text-orange-700">{r.out}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
+                  <h3 className="text-xs font-black uppercase text-indigo-950 mb-2 border-b pb-1 font-pyidaungsu">
+                    {activePrintPreview.siaLanguage === 'MM' ? '၁။ နိုင်ငံအလိုက် ဝင်ရောက်/ထွက်ခွာမှု စာရင်းအင်း' : '1. Nationality Inflow & Outflow'}
+                  </h3>
+                  {renderSiaNationalityTableContent(activePrintPreview.data?.nationalityList || [], activePrintPreview.siaLanguage, activePrintPreview.useBurmeseDigits)}
+                </div>
+
+                <div>
+                  <h3 className="text-xs font-black uppercase text-indigo-950 mb-2 border-b pb-1 font-pyidaungsu">
+                    {activePrintPreview.siaLanguage === 'MM' ? '၂။ ဗီဇာ အမျိုးအစားအလိုက် ခွဲခြားမှု စာရင်းအင်း' : '2. Visa Type Distribution'}
+                  </h3>
+                  {renderSiaVisaTableContent(activePrintPreview.data?.visaList || [], activePrintPreview.siaLanguage, activePrintPreview.useBurmeseDigits)}
                 </div>
               </div>
             )}
