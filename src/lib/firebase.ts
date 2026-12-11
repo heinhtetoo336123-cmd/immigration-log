@@ -1293,3 +1293,53 @@ export const restoreDeletedRecord = async (deletedRecordId: string, officerName:
   }
 };
 
+export const permanentlyDeleteDeletedRecord = async (deletedRecordId: string): Promise<boolean> => {
+  try {
+    const deletedList = getFromLocalStorageFallback<any>('deletedRecords') || [];
+    const targetExists = deletedList.some((d: any) => d.id === deletedRecordId);
+    if (!targetExists) return false;
+
+    const updatedDeletedList = deletedList.filter((d: any) => d.id !== deletedRecordId);
+    saveToLocalStorageFallback('deletedRecords', updatedDeletedList);
+
+    if (typeof navigator !== 'undefined' && navigator.onLine && !isFirestoreUnavailable && !isQuotaExhausted) {
+      try {
+        await ensureAuthenticated();
+        const delRef = doc(db, 'appData', 'deletedRecords');
+        await setDoc(delRef, { items: updatedDeletedList, updatedAt: new Date().toISOString() }, { merge: true });
+      } catch (err) {
+        console.warn("permanentlyDeleteDeletedRecord cloud sync warning:", err);
+      }
+    }
+
+    return true;
+  } catch (err) {
+    console.error("permanentlyDeleteDeletedRecord error:", err);
+    return false;
+  }
+};
+
+export const permanentlyDeleteAllDeletedRecords = async (targetIds?: string[]): Promise<boolean> => {
+  try {
+    const deletedList = getFromLocalStorageFallback<any>('deletedRecords') || [];
+    const idSet = Array.isArray(targetIds) && targetIds.length > 0 ? new Set(targetIds) : null;
+    const updatedDeletedList = idSet ? deletedList.filter((d: any) => !idSet.has(d.id)) : [];
+    saveToLocalStorageFallback('deletedRecords', updatedDeletedList);
+
+    if (typeof navigator !== 'undefined' && navigator.onLine && !isFirestoreUnavailable && !isQuotaExhausted) {
+      try {
+        await ensureAuthenticated();
+        const delRef = doc(db, 'appData', 'deletedRecords');
+        await setDoc(delRef, { items: updatedDeletedList, updatedAt: new Date().toISOString() }, { merge: true });
+      } catch (err) {
+        console.warn("permanentlyDeleteAllDeletedRecords cloud sync warning:", err);
+      }
+    }
+
+    return true;
+  } catch (err) {
+    console.error("permanentlyDeleteAllDeletedRecords error:", err);
+    return false;
+  }
+};
+

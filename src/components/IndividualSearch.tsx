@@ -25,10 +25,19 @@ import {
   ChevronRight,
   Save,
   Eye,
-  Building2
+  Building2,
+  Clock,
+  Plane,
+  Briefcase,
+  Truck,
+  Link2,
+  UserCheck
 } from 'lucide-react';
-import { ImmRecord, MasterItem, DossierRecord, MovementData, normalizePermitStatus, PermitStatus } from '../types';
+import { DobNumpadInput } from './DobNumpadInput';
+import { ImmRecord, MasterItem, DossierRecord, MovementData } from '../types';
 import { logActivity } from '../utils/activityLogger';
+import { triggerSynchronousPrint, IosFallbackState } from '../lib/printUtils';
+import { IosPwaPrintFallbackModal } from './IosPwaPrintFallbackModal';
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import html2canvas from 'html2canvas';
@@ -163,6 +172,30 @@ const getDaysStayedSoFar = (startDateStr: string): number => {
   }
 };
 
+// Format dates uniformly as DD-MM-YYYY for display & storage
+const formatDateDDMMYYYY = (dateStr?: string | null): string => {
+  if (!dateStr) return '';
+  const trimmed = String(dateStr).trim().replace(/[,;\s]+$/, '').trim();
+  if (!trimmed || trimmed === '-' || trimmed === 'N/A') return '';
+  const clean = trimmed.split(',')[0].split('T')[0].trim();
+  const ymd = clean.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (ymd) return `${ymd[3].padStart(2, '0')}-${ymd[2].padStart(2, '0')}-${ymd[1]}`;
+  const dmy = clean.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+  if (dmy) return `${dmy[1].padStart(2, '0')}-${dmy[2].padStart(2, '0')}-${dmy[3]}`;
+  return clean;
+};
+
+// Convert DD-MM-YYYY or ISO string to YYYY-MM-DD for <input type="date">
+const toInputDateValue = (dateStr?: string | null): string => {
+  if (!dateStr) return '';
+  const clean = String(dateStr).trim().split(',')[0].split('T')[0].trim();
+  const ymd = clean.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
+  if (ymd) return `${ymd[1]}-${ymd[2].padStart(2, '0')}-${ymd[3].padStart(2, '0')}`;
+  const dmy = clean.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})$/);
+  if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  return '';
+};
+
 // Helper to determine if a guest is currently staying (STILL_IN) or departed (DEPARTED)
 const getGuestStayStatus = (passport: string, computedMovementMap: Record<string, any>) => {
   const pp = (passport || '').trim().toUpperCase();
@@ -243,14 +276,35 @@ export const IndividualSearch = ({
   const [isExportingPDF, setIsExportingPDF] = useState(false);
   const [showPrintPreviewModal, setShowPrintPreviewModal] = useState(false);
   const [activeDossierID, setActiveDossierID] = useState<string>('');
-  const [verificationInput, setVerificationInput] = useState<string>('');
+  const [iosPrintFallback, setIosPrintFallback] = useState<IosFallbackState>({
+    open: false,
+    title: '',
+    filename: '',
+    isGenerating: false,
+    pdfBlob: null,
+    error: null
+  });
+
+  // Resolve active logged-in officer for notes, activity audit, and printed dossiers
+  const resolvedOfficerTitle = (currentUser?.title || '').trim();
+  const resolvedOfficerName = (currentUser?.name || '').trim();
+  const resolvedCloudOfficer =
+    cloudAuthUser?.username && cloudAuthUser.username !== 'LOCAL_OFFLINE'
+      ? cloudAuthUser.username.trim()
+      : '';
+  const printedOfficerName = resolvedOfficerName
+    ? (resolvedOfficerTitle ? `${resolvedOfficerTitle} ${resolvedOfficerName}` : resolvedOfficerName)
+    : (resolvedCloudOfficer || 'Duty Officer');
+  const printedOfficerRole = resolvedOfficerName
+    ? (resolvedOfficerTitle || 'Immigration Officer')
+    : (cloudAuthUser?.role ? `${cloudAuthUser.role} Officer` : 'Investigation Officer');
 
   // Auto-timestamp note inputs per passport
   const [newNoteInputs, setNewNoteInputs] = useState<Record<string, string>>({});
 
   // Direct Inline Stay Editing state per passport
   const [editingStayPassport, setEditingStayPassport] = useState<string | null>(null);
-  const [inlineStayEdits, setInlineStayEdits] = useState<Record<string, { loc: string; visa: string; start: string; end: string; allowed: string }>>({});
+  const [inlineStayEdits, setInlineStayEdits] = useState<Record<string, { loc: string; stayDescription: string; visa: string; visaNumber: string; purposeOfVisit: string; start: string; end: string; allowed: string }>>({});
 
   // Helper to handle auto-timestamp note addition
   const handleAddAutoNoteForPassport = (pp: string) => {
@@ -265,11 +319,7 @@ export const IndividualSearch = ({
     const now = new Date();
     const timestampStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')} ${now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`;
     
-    const officerTitle = currentUser?.title || '';
-    const officerName = currentUser?.name || 'Officer';
-    const authorTag = officerTitle ? `${officerTitle} ${officerName}` : officerName;
-
-    const formattedNote = `[${timestampStr} • ${authorTag}]: ${input}`;
+    const formattedNote = `[${timestampStr} • ${printedOfficerName}]: ${input}`;
     
     const currentText = currentRemarks[targetPp] !== undefined 
       ? currentRemarks[targetPp] 
@@ -291,7 +341,10 @@ export const IndividualSearch = ({
       ...prev,
       [targetPp]: {
         loc: prev[targetPp]?.loc ?? (matchedLog.loc || ''),
+        stayDescription: prev[targetPp]?.stayDescription ?? (matchedLog.stayDescription || ''),
         visa: prev[targetPp]?.visa ?? (matchedLog.visa || ''),
+        visaNumber: prev[targetPp]?.visaNumber ?? (matchedLog.visaNumber || ''),
+        purposeOfVisit: prev[targetPp]?.purposeOfVisit ?? (matchedLog.purposeOfVisit || ''),
         start: prev[targetPp]?.start ?? (matchedLog.start || ''),
         end: prev[targetPp]?.end ?? (matchedLog.end || ''),
         allowed: prev[targetPp]?.allowed ?? (matchedLog.allowed || '')
@@ -310,37 +363,40 @@ export const IndividualSearch = ({
     const editData = inlineStayEdits[targetPp];
     if (!editData) return;
 
-    if (setRecords) {
-      setRecords(prev => prev.map(r => {
-        if (r.passport.toUpperCase() === targetPp) {
-          return {
-            ...r,
-            address: editData.loc,
-            visaType: editData.visa,
-            stayFrom: editData.start,
-            stayTo: editData.end,
-            totalDays: editData.allowed
-          };
-        }
-        return r;
-      }));
-    }
+    const normalizedStart = formatDateDDMMYYYY(editData.start) || editData.start;
+    const normalizedEnd = formatDateDDMMYYYY(editData.end) || editData.end;
+    const normalizedVisaNo = (editData.visaNumber || '').trim().toUpperCase();
+    const nowIso = new Date().toISOString();
 
-    if (setTempRecords) {
-      setTempRecords(prev => prev.map(r => {
+    const applyUpdate = (list: ImmRecord[]) =>
+      list.map(r => {
         if (r.passport.toUpperCase() === targetPp) {
           return {
             ...r,
             address: editData.loc,
+            stayDescription: editData.stayDescription,
             visaType: editData.visa,
-            stayFrom: editData.start,
-            stayTo: editData.end,
-            totalDays: editData.allowed
+            visaNumber: normalizedVisaNo,
+            purposeOfVisit: editData.purposeOfVisit,
+            stayFrom: normalizedStart,
+            stayTo: normalizedEnd,
+            totalDays: editData.allowed,
+            updatedAt: nowIso
           };
         }
         return r;
-      }));
-    }
+      });
+
+    if (setRecords) setRecords(applyUpdate);
+    if (setTempRecords) setTempRecords(applyUpdate);
+
+    logActivity({
+      action: 'UPDATE',
+      module: 'FFE',
+      officerName: printedOfficerName,
+      targetId: targetPp,
+      details: `INV inline stay details updated for ${targetPp} - Visa: ${editData.visa || '-'} (No: ${normalizedVisaNo || '-'}), Stay: ${normalizedStart} to ${normalizedEnd}`
+    });
 
     setEditingStayPassport(null);
     showToast(`UPDATED STAY DETAILS FOR ${targetPp}`);
@@ -376,12 +432,14 @@ export const IndividualSearch = ({
   const [editDob, setEditDob] = useState('');
   const [editVisaNumber, setEditVisaNumber] = useState('');
   const [editAddress, setEditAddress] = useState('');
+  const [editStayDescription, setEditStayDescription] = useState('');
+  const [editPurposeOfVisit, setEditPurposeOfVisit] = useState('');
   const [editVisaType, setEditVisaType] = useState('');
   const [editStayFrom, setEditStayFrom] = useState('');
   const [editStayTo, setEditStayTo] = useState('');
   const [editTotalDays, setEditTotalDays] = useState('');
 
-  // Re-compute active movement data map in real-time
+  // Re-compute active movement data map in real-time with complete profile & travel fields
   const computedMovementMap = useMemo(() => {
     const map: Record<string, any> = {};
     [...records]
@@ -393,55 +451,128 @@ export const IndividualSearch = ({
         return 0;
       })
       .forEach(r => {
-        const pp = r.passport.toUpperCase();
+        if (!r || !r.passport) return;
+        const pp = r.passport.trim().toUpperCase();
+        if (!pp) return;
+        const recDob = formatDateDDMMYYYY(r.dob) || '';
+        const recVisaNo = (r.visaNumber || (r as any).visaNo || '').trim();
         if (!map[pp]) {
-          map[pp] = { 
-            p: pp, n: r.fullname, nat: r.nationality, loc: r.address, 
-            visa: r.visaType, gender: r.gender, start: r.stayFrom, 
-            end: r.stayTo, allowed: r.totalDays, vInfo: r.vehicleInfo, 
+          map[pp] = {
+            p: pp,
+            n: r.fullname || '',
+            nat: r.nationality || '',
+            loc: r.address || '',
+            visa: r.visaType || '',
+            visaNumber: recVisaNo,
+            dob: recDob,
+            gender: r.gender || '',
+            start: r.stayFrom || '',
+            end: r.stayTo || '',
+            allowed: r.totalDays || '',
+            vInfo: r.vehicleInfo || '',
+            arrivedFrom: r.arrivedFrom || '',
+            departedTo: r.departedTo || '',
+            purposeOfVisit: r.purposeOfVisit || '',
             agent: r.broughtBy || '',
             contact: r.contactDetails || '',
-            in: '', out: '', inTime: 0, outTime: 0, 
-            latestTime: 0, lastId: r.id,
+            offName: r.officialName || '',
+            offTitle: r.officialTitle || '',
+            logType: r.logType || 'FFE',
+            previousPassport: r.previousPassport || '',
+            dualPassportRemarks: r.dualPassportRemarks || '',
+            in: '',
+            out: '',
+            inTime: 0,
+            outTime: 0,
+            latestTime: 0,
+            lastId: r.id,
             stayDescription: r.stayDescription || '',
-            stillPermittedStatus: r.stillPermittedStatus || '',
-            permittedBy: r.permittedBy || '',
             remarks: r.remarks || ''
           };
         }
         const recTime = parseTimestamp(r.timestamp);
         if (r.mode === 'IN') {
-          Object.assign(map[pp], { 
-            in: r.timestamp, inTime: recTime, out: '', 
-            outTime: 0, loc: r.address, visa: r.visaType, 
-            agent: r.broughtBy || '',
+          Object.assign(map[pp], {
+            in: r.timestamp,
+            inTime: recTime,
+            out: '',
+            outTime: 0,
+            loc: r.address || map[pp].loc,
+            visa: r.visaType || map[pp].visa,
+            visaNumber: recVisaNo || map[pp].visaNumber || '',
+            dob: recDob || map[pp].dob || '',
+            agent: r.broughtBy || map[pp].agent || '',
             contact: r.contactDetails || map[pp].contact,
-            start: r.stayFrom, end: r.stayTo, allowed: r.totalDays, 
+            vInfo: r.vehicleInfo || map[pp].vInfo || '',
+            arrivedFrom: r.arrivedFrom || map[pp].arrivedFrom || '',
+            departedTo: r.departedTo || map[pp].departedTo || '',
+            purposeOfVisit: r.purposeOfVisit || map[pp].purposeOfVisit || '',
+            offName: r.officialName || map[pp].offName || '',
+            offTitle: r.officialTitle || map[pp].offTitle || '',
+            logType: r.logType || map[pp].logType || 'FFE',
+            previousPassport: r.previousPassport || map[pp].previousPassport || '',
+            dualPassportRemarks: r.dualPassportRemarks || map[pp].dualPassportRemarks || '',
+            start: r.stayFrom || map[pp].start,
+            end: r.stayTo || map[pp].end,
+            allowed: r.totalDays || map[pp].allowed,
             lastId: r.id,
             stayDescription: r.stayDescription || map[pp].stayDescription,
-            stillPermittedStatus: r.stillPermittedStatus || map[pp].stillPermittedStatus,
-            permittedBy: r.permittedBy || map[pp].permittedBy,
             remarks: r.remarks || map[pp].remarks
           });
         } else if (r.mode === 'OUT' && recTime >= map[pp].inTime) {
           Object.assign(map[pp], {
             out: r.timestamp,
             outTime: recTime,
-            lastId: r.id
+            lastId: r.id,
+            vInfo: r.vehicleInfo || map[pp].vInfo || '',
+            departedTo: r.departedTo || map[pp].departedTo || '',
+            offName: r.officialName || map[pp].offName || '',
+            offTitle: r.officialTitle || map[pp].offTitle || ''
           });
         }
-        if (recTime > map[pp].latestTime) {
+        if (recTime >= map[pp].latestTime) {
           map[pp].latestTime = recTime;
           if (r.fullname) map[pp].n = r.fullname;
           if (r.nationality) map[pp].nat = r.nationality;
           if (r.gender) map[pp].gender = r.gender;
+          if (recDob) map[pp].dob = recDob;
+          if (recVisaNo) map[pp].visaNumber = recVisaNo;
+          if (r.visaType) map[pp].visa = r.visaType;
+          if (r.address) map[pp].loc = r.address;
+          if (r.stayDescription) map[pp].stayDescription = r.stayDescription;
+          if (r.purposeOfVisit) map[pp].purposeOfVisit = r.purposeOfVisit;
+          if (r.vehicleInfo) map[pp].vInfo = r.vehicleInfo;
+          if (r.arrivedFrom) map[pp].arrivedFrom = r.arrivedFrom;
+          if (r.departedTo) map[pp].departedTo = r.departedTo;
           if (r.broughtBy) map[pp].agent = r.broughtBy;
           if (r.contactDetails) map[pp].contact = r.contactDetails;
+          if (r.officialName) map[pp].offName = r.officialName;
+          if (r.officialTitle) map[pp].offTitle = r.officialTitle;
+          if (r.previousPassport) map[pp].previousPassport = r.previousPassport;
+          if (r.dualPassportRemarks) map[pp].dualPassportRemarks = r.dualPassportRemarks;
           if (r.remarks) map[pp].remarks = r.remarks;
         }
       });
+
+    // Backfill from parent passportToLatestInfo / movementMap if provided
+    Object.keys(map).forEach(pp => {
+      const parentM = movementMap?.[pp];
+      const latestInfo = passportToLatestInfo?.[pp];
+      if (latestInfo) {
+        if (latestInfo.fullname) map[pp].n = latestInfo.fullname;
+        if (latestInfo.nationality) map[pp].nat = latestInfo.nationality;
+        if (latestInfo.gender) map[pp].gender = latestInfo.gender;
+        if (!map[pp].dob && latestInfo.dob) map[pp].dob = formatDateDDMMYYYY(latestInfo.dob);
+        if (!map[pp].visaNumber && latestInfo.visaNumber) map[pp].visaNumber = latestInfo.visaNumber;
+      }
+      if (parentM) {
+        if (!map[pp].dob && parentM.dob) map[pp].dob = formatDateDDMMYYYY(parentM.dob);
+        if (!map[pp].visaNumber && parentM.visaNumber) map[pp].visaNumber = parentM.visaNumber;
+      }
+    });
+
     return map;
-  }, [records]);
+  }, [records, movementMap, passportToLatestInfo]);
 
   // Compute active checked-in guests
   const activeStayedIn = useMemo(() => {
@@ -460,28 +591,37 @@ export const IndividualSearch = ({
 
   // Group records by passport to get unique people for search bar suggestions
   const uniquePeople = useMemo(() => {
-    const map: Record<string, { passport: string; previousPassport?: string; dualPassportRemarks?: string; fullname: string; nationality: string; gender: string; address: string; latestTime: number }> = {};
+    const map: Record<string, { passport: string; previousPassport?: string; dualPassportRemarks?: string; fullname: string; nationality: string; gender: string; dob: string; visaType: string; visaNumber: string; address: string; latestTime: number }> = {};
     records.forEach(r => {
+      if (!r || !r.passport) return;
       const p = r.passport.trim().toUpperCase();
       if (!p) return;
       const t = parseTimestamp(r.timestamp);
-      if (!map[p] || t > map[p].latestTime) {
+      const recDob = formatDateDDMMYYYY(r.dob);
+      const recVisaNo = (r.visaNumber || (r as any).visaNo || '').trim();
+      if (!map[p] || t >= map[p].latestTime) {
         map[p] = {
           passport: r.passport,
-          previousPassport: r.previousPassport,
-          dualPassportRemarks: r.dualPassportRemarks,
-          fullname: r.fullname,
-          nationality: r.nationality,
-          gender: r.gender,
-          address: r.address || '',
+          previousPassport: r.previousPassport || map[p]?.previousPassport,
+          dualPassportRemarks: r.dualPassportRemarks || map[p]?.dualPassportRemarks,
+          fullname: r.fullname || map[p]?.fullname || '',
+          nationality: r.nationality || map[p]?.nationality || '',
+          gender: r.gender || map[p]?.gender || '',
+          dob: recDob || map[p]?.dob || '',
+          visaType: r.visaType || map[p]?.visaType || '',
+          visaNumber: recVisaNo || map[p]?.visaNumber || '',
+          address: r.address || map[p]?.address || '',
           latestTime: t
         };
+      } else {
+        if (!map[p].dob && recDob) map[p].dob = recDob;
+        if (!map[p].visaNumber && recVisaNo) map[p].visaNumber = recVisaNo;
       }
     });
     return Object.values(map);
   }, [records]);
 
-  // Filter unique people by query (passport, previous passport, name, nationality, or stay address)
+  // Filter unique people by query (passport, previous passport, name, nationality, visa number, DOB, or stay address)
   const filteredPeople = useMemo(() => {
     if (!searchQuery.trim()) return [];
     const q = searchQuery.toLowerCase();
@@ -490,6 +630,8 @@ export const IndividualSearch = ({
            (p.previousPassport && p.previousPassport.toLowerCase().includes(q)) ||
            p.fullname.toLowerCase().includes(q) ||
            (p.nationality && p.nationality.toLowerCase().includes(q)) ||
+           (p.visaNumber && p.visaNumber.toLowerCase().includes(q)) ||
+           (p.dob && p.dob.toLowerCase().includes(q)) ||
            (p.address && p.address.toLowerCase().includes(q))
     );
   }, [uniquePeople, searchQuery]);
@@ -519,28 +661,33 @@ export const IndividualSearch = ({
     showToast(`REMOVED ${passport} FROM INVESTIGATION GROUP`);
   };
 
-  // Open Quick Edit modal
+  // Open Quick Edit modal using the latest record & merged profile
   const openQuickEdit = (passport: string) => {
     if (isViewer) {
       showToast("🔒 Viewer Level သတ်မှတ်ထားသောကြောင့် အချက်အလက် ပြင်ဆင်ခွင့် ပိတ်ထားပါသည် (Read-Only)");
       return;
     }
     const pp = passport.toUpperCase();
-    const matched = records.find(r => r.passport.toUpperCase() === pp) || 
-                    tempRecords?.find(r => r.passport.toUpperCase() === pp) || 
-                    computedMovementMap[pp];
-    if (matched) {
+    const personLogs = [...records, ...(tempRecords || [])]
+      .filter(r => r.passport && r.passport.toUpperCase() === pp)
+      .sort((a, b) => parseTimestamp(b.timestamp) - parseTimestamp(a.timestamp));
+    const latestRec = personLogs[0];
+    const mapBio = computedMovementMap[pp];
+
+    if (latestRec || mapBio) {
       setQuickEditPassport(pp);
-      setEditFullName(matched.fullname || '');
-      setEditNationality(matched.nationality || '');
-      setEditGender(matched.gender || '');
-      setEditDob(matched.dob || '');
-      setEditVisaNumber(matched.visaNumber || (matched as any).visaNo || '');
-      setEditAddress(matched.address || '');
-      setEditVisaType(matched.visaType || '');
-      setEditStayFrom(matched.stayFrom || '');
-      setEditStayTo(matched.stayTo || '');
-      setEditTotalDays(matched.totalDays || '');
+      setEditFullName(latestRec?.fullname || mapBio?.n || '');
+      setEditNationality(latestRec?.nationality || mapBio?.nat || '');
+      setEditGender((latestRec?.gender || mapBio?.gender || '') as 'M' | 'F' | '');
+      setEditDob(formatDateDDMMYYYY(latestRec?.dob || mapBio?.dob || ''));
+      setEditVisaNumber((latestRec?.visaNumber || (latestRec as any)?.visaNo || mapBio?.visaNumber || '').toUpperCase());
+      setEditAddress(latestRec?.address || mapBio?.loc || '');
+      setEditStayDescription(latestRec?.stayDescription || mapBio?.stayDescription || '');
+      setEditPurposeOfVisit(latestRec?.purposeOfVisit || mapBio?.purposeOfVisit || '');
+      setEditVisaType(latestRec?.visaType || mapBio?.visa || '');
+      setEditStayFrom(toInputDateValue(latestRec?.stayFrom || mapBio?.start || ''));
+      setEditStayTo(toInputDateValue(latestRec?.stayTo || mapBio?.end || ''));
+      setEditTotalDays(String(latestRec?.totalDays || mapBio?.allowed || ''));
     } else {
       showToast("GUEST HISTORY LOG NOT FOUND");
     }
@@ -554,57 +701,44 @@ export const IndividualSearch = ({
     }
     if (!quickEditPassport) return;
     const pp = quickEditPassport.toUpperCase();
+    const formattedDob = formatDateDDMMYYYY(editDob) || editDob.trim();
+    const formattedStayFrom = formatDateDDMMYYYY(editStayFrom) || editStayFrom.trim();
+    const formattedStayTo = formatDateDDMMYYYY(editStayTo) || editStayTo.trim();
+    const cleanedVisaNo = editVisaNumber.trim().toUpperCase();
+    const nowIso = new Date().toISOString();
 
-    if (setRecords) {
-      setRecords(prev => prev.map(r => {
+    const applyUpdate = (prev: ImmRecord[]) =>
+      prev.map(r => {
         if (r.passport.toUpperCase() === pp) {
           return {
             ...r,
             fullname: editFullName,
             nationality: editNationality,
             gender: editGender,
-            dob: editDob,
-            visaNumber: editVisaNumber,
+            dob: formattedDob,
+            visaNumber: cleanedVisaNo,
             address: editAddress,
+            stayDescription: editStayDescription,
+            purposeOfVisit: editPurposeOfVisit,
             visaType: editVisaType,
-            stayFrom: editStayFrom,
-            stayTo: editStayTo,
+            stayFrom: formattedStayFrom,
+            stayTo: formattedStayTo,
             totalDays: editTotalDays,
-            updatedAt: new Date().toISOString()
+            updatedAt: nowIso
           };
         }
         return r;
-      }));
-    }
+      });
 
-    if (setTempRecords) {
-      setTempRecords(prev => prev.map(r => {
-        if (r.passport.toUpperCase() === pp) {
-          return {
-            ...r,
-            fullname: editFullName,
-            nationality: editNationality,
-            gender: editGender,
-            dob: editDob,
-            visaNumber: editVisaNumber,
-            address: editAddress,
-            visaType: editVisaType,
-            stayFrom: editStayFrom,
-            stayTo: editStayTo,
-            totalDays: editTotalDays,
-            updatedAt: new Date().toISOString()
-          };
-        }
-        return r;
-      }));
-    }
+    if (setRecords) setRecords(applyUpdate);
+    if (setTempRecords) setTempRecords(applyUpdate);
 
     logActivity({
       action: 'UPDATE',
       module: 'FFE',
-      officerName: currentUser?.name,
+      officerName: printedOfficerName,
       targetId: pp,
-      details: `Quick Edit profile updated for Passport ${pp} (${editFullName || 'N/A'}, ${editNationality || 'N/A'}) - DOB: ${editDob || '-'}, Visa No: ${editVisaNumber || '-'}, Visa: ${editVisaType || '-'}, Stay: ${editStayFrom} to ${editStayTo}`
+      details: `Quick Edit profile updated for Passport ${pp} (${editFullName || 'N/A'}, ${editNationality || 'N/A'}) - DOB: ${formattedDob || '-'}, Visa No: ${cleanedVisaNo || '-'}, Visa: ${editVisaType || '-'}, Stay: ${formattedStayFrom} to ${formattedStayTo}`
     });
 
     showToast(`UPDATED ALL HISTORICAL REGISTER RECORDS FOR ${pp}`);
@@ -627,7 +761,7 @@ export const IndividualSearch = ({
     logActivity({
       action: 'UPDATE',
       module: 'FFE',
-      officerName: currentUser?.name,
+      officerName: printedOfficerName,
       targetId: pp,
       details: `Dossier remarks updated for Passport ${pp}: "${remarkText}"`
     });
@@ -648,18 +782,21 @@ export const IndividualSearch = ({
         "Sr. No.": idx + 1,
         "Passport Number": m.p,
         "Guest Full Name": m.n,
+        "Date of Birth (DOB)": m.dob || '-',
         "Nationality": m.nat,
         "Gender": m.gender === 'M' ? 'MALE' : m.gender === 'F' ? 'FEMALE' : '-',
         "Residence Stay Address": m.loc,
         "Address Detail Description": m.stayDescription || '-',
         "Visa Type": m.visa,
+        "Visa Number": m.visaNumber || '-',
         "Stay Start From": m.start,
         "Stay Expired To": m.end,
         "Allowed Duration Days": m.allowed,
         "Remaining Permitted Days": getRemainingDaysNum(m.end),
         "Elapsed Days Stayed So Far": getDaysStayedSoFar(m.start),
         "Local Broker / Sponsor": m.agent || '-',
-        "Broker Contact Details": m.contact || '-'
+        "Broker Contact Details": m.contact || '-',
+        "Exported By Officer": printedOfficerName
       }));
 
       const sheetName = activeAlertTab === 'OVERSTAY' ? "Overstay Warning List" : "Long Stayers Warning List";
@@ -687,23 +824,31 @@ export const IndividualSearch = ({
 
       // Sheet 1: Group Comparison Matrix Summary
       const summaryRows = selectedPassports.map((pp, idx) => {
-        const matched = computedMovementMap[pp] || { p: pp, n: '-', nat: '-', gender: '-', loc: '-', visa: '-', start: '-', end: '-', allowed: '-', agent: '', contact: '' };
+        const matched = computedMovementMap[pp] || { p: pp, n: '-', dob: '-', nat: '-', gender: '-', loc: '-', visa: '-', visaNumber: '-', start: '-', end: '-', allowed: '-', agent: '', contact: '' };
         const statusInfo = getGuestStayStatus(pp, computedMovementMap);
         return {
           "Sr No": idx + 1,
           "Passport": matched.p,
+          "Previous Passport": matched.previousPassport || '-',
           "Full Name": matched.n,
+          "Date of Birth (DOB)": matched.dob || '-',
           "Stay Status (နေထိုင်မှုအခြေအနေ)": statusInfo.label + (statusInfo.subLabel ? ` (${statusInfo.subLabel})` : ''),
           "Nationality": matched.nat,
           "Gender": matched.gender === 'M' ? 'MALE' : matched.gender === 'F' ? 'FEMALE' : matched.gender || '-',
           "Registered Address": matched.loc,
+          "Address Detail Description": matched.stayDescription || '-',
           "Visa Classification": matched.visa,
+          "Visa Number": matched.visaNumber || '-',
+          "Purpose of Visit": matched.purposeOfVisit || '-',
           "Validity Schedule": `${matched.start} to ${matched.end}`,
           "Allowed Days": matched.allowed,
           "Remaining Days": getRemainingDaysNum(matched.end),
+          "Transport Vehicle": matched.vInfo || '-',
+          "Route (Origin -> Destination)": `${matched.arrivedFrom || '-'} -> ${matched.departedTo || '-'}`,
           "Local Sponsor / Caller": matched.agent || '-',
           "Sponsor Contact details": matched.contact || '-',
-          "Custom Investigation Remarks": currentRemarks[pp] || matched.remarks || 'No special remarks.'
+          "Custom Investigation Remarks": currentRemarks[pp] || matched.remarks || 'No special remarks.',
+          "Printed By Officer": printedOfficerName
         };
       });
 
@@ -724,7 +869,10 @@ export const IndividualSearch = ({
             "Log Date & Time": log.timestamp,
             "Movement Direction": log.mode,
             "Full Name": log.fullname,
+            "Date of Birth (DOB)": formatDateDDMMYYYY(log.dob) || '-',
             "Visa Type": log.visaType,
+            "Visa Number": log.visaNumber || (log as any).visaNo || '-',
+            "Purpose of Visit": log.purposeOfVisit || '-',
             "Stay From": log.stayFrom,
             "Stay To": log.stayTo,
             "Days Allowed": log.totalDays,
@@ -735,8 +883,9 @@ export const IndividualSearch = ({
             "Transport vehicle Carrier": log.vehicleInfo || '-',
             "Origin Arrived From": log.arrivedFrom || '-',
             "Destination Departed To": log.departedTo || '-',
-            "Registered Officer": `${log.officialTitle || ''} ${log.officialName || ''}`,
-            "Permit verification status": log.stillPermittedStatus || 'CONFIRMED'
+            "Registered Officer": `${log.officialTitle || ''} ${log.officialName || ''}`.trim() || 'System',
+            "Remarks": log.remarks || '-',
+            "Printed By Officer": printedOfficerName
           });
         });
       });
@@ -752,7 +901,7 @@ export const IndividualSearch = ({
     }
   };
 
-  // 100% Bulletproof Native HTML A4 Printing pattern
+  // 100% Bulletproof Synchronous Native Printing + iOS Standalone PWA AirPrint/PDF Fallback
   const handlePrintGroupDossier = () => {
     if (selectedPassports.length === 0) {
       showToast("NO PASSPORTS SELECTED FOR PRINTING");
@@ -767,45 +916,47 @@ export const IndividualSearch = ({
       return;
     }
 
-    // Reuse or create #temp-print-area directly on document.body
-    let printArea = document.getElementById('temp-print-area');
-    if (!printArea) {
-      printArea = document.createElement('div');
-      printArea.id = 'temp-print-area';
-      document.body.appendChild(printArea);
-    }
+    const pdfPages = Array.from(document.querySelectorAll('#pdf-capture-container .pdf-page')) as HTMLElement[];
+    const docId = activeDossierID || `INV_${Date.now()}`;
+    showToast(`OPENING PRINT (${printedOfficerName})...`);
 
-    // Reset inner content
-    printArea.innerHTML = '';
-
-    // Printable style overrides for high-contrast A4 print output
-    const styleEl = document.createElement('style');
-    styleEl.innerHTML = `
-      @media print {
-        @page { size: A4 portrait; margin: 0.5in; }
-        body > :not(#temp-print-area), .no-print { display: none !important; }
-        #temp-print-area { display: block !important; visibility: visible !important; width: 100% !important; background: #ffffff !important; color: #000000 !important; }
-        .print-page-break { page-break-before: always !important; break-before: page !important; }
-        table { page-break-inside: avoid !important; width: 100% !important; border-collapse: collapse !important; }
-        tr, td, th { page-break-inside: avoid !important; }
+    triggerSynchronousPrint({
+      element: sourceEl,
+      pageElements: pdfPages.length > 0 ? pdfPages : undefined,
+      isLandscape: false,
+      pageMargin: '0.45in',
+      sourceTag: 'invDossier',
+      title: `Investigation Dossier (${docId})`,
+      filename: `IMM_Dossier_${docId}.pdf`,
+      onMissingElement: () => showToast("PRINT DATA SOURCE NOT FOUND"),
+      onFallbackStart: ({ title, filename }) => {
+        setIosPrintFallback({
+          open: true,
+          title,
+          filename,
+          isGenerating: true,
+          pdfBlob: null,
+          error: null
+        });
+      },
+      onFallbackSuccess: (blob, { title, filename }) => {
+        setIosPrintFallback({
+          open: true,
+          title,
+          filename,
+          isGenerating: false,
+          pdfBlob: blob,
+          error: null
+        });
+      },
+      onFallbackError: () => {
+        setIosPrintFallback(prev => ({
+          ...prev,
+          isGenerating: false,
+          error: 'Could not prepare printable PDF. Please try Word (DOC) or Web (HTML) export.'
+        }));
       }
-    `;
-    printArea.appendChild(styleEl);
-
-    // Clone sourceEl content and unhide for print preview rasterizer
-    const contentClone = sourceEl.cloneNode(true) as HTMLElement;
-    contentClone.style.display = 'block';
-    contentClone.style.visibility = 'visible';
-    contentClone.classList.remove('hidden');
-
-    printArea.appendChild(contentClone);
-
-    showToast("OPENING PRINT PREVIEW...");
-
-    setTimeout(() => {
-      window.focus();
-      window.print();
-    }, 250);
+    });
   };
 
   const saveActiveDossierToHistory = () => {
@@ -1036,7 +1187,7 @@ export const IndividualSearch = ({
             <span class="dossier-title-badge">Group Stay Verification & Intelligence Report</span>
           </div>
           <div class="meta-info">
-            DOSSIER IDENTIFICATION NO: ${activeDossierID} <br/>
+            DOSSIER IDENTIFICATION NO: ${activeDossierID} • PRINTED BY OFFICER: ${printedOfficerName} <br/>
             GENERATED: ${new Date().toLocaleString()} • CONFIDENTIAL OFFICIAL RECORDS COPY
           </div>
         </div>
@@ -1046,13 +1197,13 @@ export const IndividualSearch = ({
           <thead>
             <tr>
               <th style="width: 4%; text-align: center;">#</th>
-              <th style="width: 20%;">Guest Name / Passport</th>
-              <th style="width: 14%; text-align: center;">Stay Status</th>
-              <th style="width: 12%;">Nationality</th>
-              <th style="width: 22%;">Residence Stay Address</th>
-              <th style="width: 16%;">Visa & Validity</th>
-              <th style="width: 12%;">Local Sponsor</th>
-              <th style="width: 10%; text-align: center;">Remaining</th>
+              <th style="width: 19%;">Passport / Name / DOB</th>
+              <th style="width: 13%; text-align: center;">Stay Status</th>
+              <th style="width: 11%;">Nationality</th>
+              <th style="width: 21%;">Residence Stay Address</th>
+              <th style="width: 17%;">Visa Type / No. & Validity</th>
+              <th style="width: 10%;">Sponsor</th>
+              <th style="width: 8%; text-align: center;">Rem.</th>
             </tr>
           </thead>
           <tbody>
@@ -1074,13 +1225,15 @@ export const IndividualSearch = ({
             <td>
               <div class="font-bold font-mono" style="color: #1e3a8a; font-size: 9.5pt;">${pp}</div>
               <div style="font-size: 8.5pt; font-weight: bold; color: #334155;">${m.n || '-'}</div>
+              <div style="font-size: 7.5pt; color: #64748b;">DOB: ${m.dob || '-'}</div>
             </td>
             <td class="text-center">${statusBadgeHtml}</td>
-            <td class="font-bold">${m.nat || '-'}</td>
+            <td class="font-bold">${m.nat || '-'} (${m.gender || '-'})</td>
             <td>${m.loc || '-'}</td>
             <td>
               <div class="font-bold">${m.visa || '-'}</div>
-              <div style="font-size: 8pt; color: #64748b;">${m.start} to ${m.end}</div>
+              <div style="font-size: 8pt; color: #1e3a8a; font-weight: bold;">No: ${m.visaNumber || '-'}</div>
+              <div style="font-size: 7.5pt; color: #64748b;">${m.start || '-'} to ${m.end || '-'}</div>
             </td>
             <td>${m.agent || '-'}</td>
             <td class="text-center font-bold font-mono">
@@ -1098,12 +1251,13 @@ export const IndividualSearch = ({
         <table class="signature-table" style="width: 100%;">
           <tr>
             <td style="width: 33%;">
-              <div style="border-top: 1px solid #94a3b8; padding-top: 8px; font-weight: bold; font-size: 9.5pt;">Prepared By</div>
-              <div style="font-size: 8pt; color: #64748b; margin-top: 3px;">Immigration Investigator</div>
+              <div style="border-top: 1px solid #94a3b8; padding-top: 8px; font-weight: bold; font-size: 9.5pt;">Prepared & Printed By</div>
+              <div style="font-size: 9pt; font-weight: bold; color: #1e3a8a; margin-top: 4px;">${printedOfficerName}</div>
+              <div style="font-size: 8pt; color: #64748b; margin-top: 2px;">${printedOfficerRole}</div>
             </td>
             <td style="width: 33%;">
               <div style="border-top: 1px solid #94a3b8; padding-top: 8px; font-weight: bold; font-size: 9.5pt;">Verified By</div>
-              <div style="font-size: 8pt; color: #64748b; margin-top: 3px;">Duty Commander</div>
+              <div style="font-size: 8pt; color: #64748b; margin-top: 3px;">Duty Commander / Supervisor</div>
             </td>
             <td style="width: 34%;">
               <div class="stamp-box">
@@ -1127,7 +1281,7 @@ export const IndividualSearch = ({
         .filter(r => r.passport.trim().toUpperCase() === pp.toUpperCase())
         .sort((a, b) => parseTimestamp(b.timestamp) - parseTimestamp(a.timestamp));
 
-      const personCheckingHistory: any[] = [];
+      const remDays = getRemainingDaysNum(bio.end);
 
       htmlContent += `
         <div class="dossier-header">
@@ -1137,7 +1291,7 @@ export const IndividualSearch = ({
             <span class="dossier-title-badge">CONFIDENTIAL INVESTIGATION RECORD</span>
           </div>
           <div class="meta-info">
-            DOSSIER IDENTIFICATION NO: ${activeDossierID} <br/>
+            DOSSIER IDENTIFICATION NO: ${activeDossierID} • PRINTED BY: ${printedOfficerName} <br/>
             Dossier Record #${idx + 1} of ${selectedPassports.length} • Generated on ${new Date().toLocaleString()}
           </div>
         </div>
@@ -1147,7 +1301,7 @@ export const IndividualSearch = ({
             <tr>
               <td style="width: 50%;">
                 <div class="label">Passport Number</div>
-                <div class="value" style="font-size: 11pt; color: #1e3a8a;">🛂 ${pp}</div>
+                <div class="value" style="font-size: 11pt; color: #1e3a8a;">🛂 ${pp}${bio.previousPassport ? ` (Prev: ${bio.previousPassport})` : ''}</div>
               </td>
               <td style="width: 50%;">
                 <div class="label">Full Name</div>
@@ -1156,12 +1310,38 @@ export const IndividualSearch = ({
             </tr>
             <tr>
               <td>
-                <div class="label">Nationality & Gender</div>
-                <div class="value">🌐 ${bio.nat || '-'} (${bio.gender === 'M' ? 'MALE' : 'FEMALE'})</div>
+                <div class="label">Date of Birth (DOB)</div>
+                <div class="value">🎂 ${bio.dob || '-'}</div>
               </td>
               <td>
-                <div class="label">Visa Category & Validity</div>
-                <div class="value">📅 ${bio.visa || '-'} (${bio.start} to ${bio.end})</div>
+                <div class="label">Nationality & Gender</div>
+                <div class="value">🌐 ${bio.nat || '-'} (${bio.gender === 'M' ? 'MALE' : bio.gender === 'F' ? 'FEMALE' : bio.gender || '-'})</div>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <div class="label">Visa Category</div>
+                <div class="value">📄 ${bio.visa || '-'}</div>
+              </td>
+              <td>
+                <div class="label">Visa Number</div>
+                <div class="value font-mono" style="color: #1e3a8a;">🔢 ${bio.visaNumber || '-'}</div>
+              </td>
+            </tr>
+            <tr>
+              <td colspan="2">
+                <div class="label">Stay Validity Schedule</div>
+                <div class="value">📅 ${bio.start || '-'} to ${bio.end || '-'} (${bio.allowed || '-'} Days | Rem: ${remDays} Days)</div>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <div class="label">Purpose of Visit</div>
+                <div class="value">${bio.purposeOfVisit || '-'}</div>
+              </td>
+              <td>
+                <div class="label">Carrier Vehicle & Route</div>
+                <div class="value">${bio.vInfo || '-'} (${bio.arrivedFrom || '-'} ➔ ${bio.departedTo || '-'})</div>
               </td>
             </tr>
             <tr>
@@ -1202,10 +1382,10 @@ export const IndividualSearch = ({
           <thead>
             <tr>
               <th style="width: 5%; text-align: center;">#</th>
-              <th style="width: 20%;">Timestamp</th>
-              <th style="width: 10%; text-align: center;">Direction</th>
-              <th style="width: 25%;">Visa & Stay Schedule</th>
-              <th style="width: 25%;">Stay Address</th>
+              <th style="width: 18%;">Timestamp</th>
+              <th style="width: 9%; text-align: center;">Dir</th>
+              <th style="width: 26%;">Visa Type / Visa No. & Schedule</th>
+              <th style="width: 27%;">Stay Address & Vehicle / Route</th>
               <th style="width: 15%;">Registered Officer</th>
             </tr>
           </thead>
@@ -1219,7 +1399,7 @@ export const IndividualSearch = ({
           </tr>
         `;
       } else {
-        personLogs.slice(0, 10).forEach((log, lIdx) => {
+        personLogs.slice(0, 12).forEach((log, lIdx) => {
           htmlContent += `
             <tr>
               <td class="text-center">${lIdx + 1}</td>
@@ -1228,10 +1408,14 @@ export const IndividualSearch = ({
                 <span class="${log.mode === 'IN' ? 'badge-green' : 'badge-red'}">${log.mode}</span>
               </td>
               <td>
-                <div class="font-bold" style="font-size: 8.5pt;">${log.visaType}</div>
-                ${log.stayFrom ? `<div style="font-size: 7.5pt; color: #64748b; margin-top: 2px;">${log.stayFrom} to ${log.stayTo}</div>` : ''}
+                <div class="font-bold" style="font-size: 8.5pt;">${log.visaType || '-'}</div>
+                <div class="font-mono" style="font-size: 8pt; color: #1e3a8a; font-weight: bold;">No: ${log.visaNumber || (log as any).visaNo || '-'}</div>
+                ${log.stayFrom ? `<div style="font-size: 7.5pt; color: #64748b; margin-top: 2px;">${log.stayFrom} to ${log.stayTo} (${log.totalDays || '-'}d)</div>` : ''}
               </td>
-              <td style="font-size: 8.5pt;">${log.address || '-'}</td>
+              <td style="font-size: 8.5pt;">
+                <div>${log.address || '-'}</div>
+                ${log.vehicleInfo || log.arrivedFrom || log.departedTo ? `<div style="font-size: 7.5pt; color: #64748b; margin-top: 2px;">${log.vehicleInfo || ''} ${log.arrivedFrom || log.departedTo ? `(${log.arrivedFrom || '-'} ➔ ${log.departedTo || '-'})` : ''}</div>` : ''}
+              </td>
               <td style="font-size: 8.5pt; font-weight: bold; color: #475569;">${log.officialTitle || ''} ${log.officialName || 'System'}</td>
             </tr>
           `;
@@ -1242,52 +1426,13 @@ export const IndividualSearch = ({
           </tbody>
         </table>
 
-        <!-- Verification annals -->
-        ${personCheckingHistory.length > 0 ? `
-          <h3>🔍 Physical Verification Annals</h3>
-          <table>
-            <thead>
-              <tr>
-                <th style="width: 5%; text-align: center;">#</th>
-                <th style="width: 20%;">Check Date</th>
-                <th style="width: 22%;">Verified Status</th>
-                <th style="width: 35%;">Confirmed Address</th>
-                <th style="width: 18%;">Verifier</th>
-              </tr>
-            </thead>
-            <tbody>
-        ` : ''}
-      `;
-
-      if (personCheckingHistory.length > 0) {
-        personCheckingHistory.forEach((ch, cIdx) => {
-          const isNotMatch = ch.status?.includes('NOT');
-          htmlContent += `
-            <tr>
-              <td class="text-center">${cIdx + 1}</td>
-              <td class="font-mono" style="font-size: 8.5pt;">${ch.checkDate}</td>
-              <td class="font-bold">
-                <span class="${isNotMatch ? 'badge-red' : 'badge-green'}">${ch.status}</span>
-              </td>
-              <td style="font-size: 8.5pt;">${ch.confirmedAddress || '-'}</td>
-              <td style="font-size: 8.5pt; font-weight: bold; color: #475569;">${ch.officerTitle || ''} ${ch.officerName || 'Officer'}</td>
-            </tr>
-          `;
-        });
-
-        htmlContent += `
-            </tbody>
-          </table>
-        `;
-      }
-
-      htmlContent += `
         <!-- Signatures on Individual Page -->
         <table class="signature-table" style="width: 100%;">
           <tr>
             <td style="width: 50%;">
               <div style="border-top: 1px solid #cbd5e1; padding-top: 8px; font-weight: bold; font-size: 9pt;">Prepared & Authenticated By</div>
-              <div style="font-size: 8pt; color: #64748b; margin-top: 2px;">Investigation Analyst Officer</div>
+              <div style="font-size: 9pt; font-weight: bold; color: #1e3a8a; margin-top: 4px;">${printedOfficerName}</div>
+              <div style="font-size: 8pt; color: #64748b; margin-top: 2px;">${printedOfficerRole}</div>
             </td>
             <td style="width: 50%;">
               <div style="border-top: 1px solid #cbd5e1; padding-top: 8px; font-weight: bold; font-size: 9pt;">Reviewed & Certified By</div>
@@ -1572,7 +1717,7 @@ export const IndividualSearch = ({
             <span class="dossier-title-badge">Group Stay Verification & Intelligence Report</span>
           </div>
           <div class="meta-info">
-            DOSSIER IDENTIFICATION NO: ${activeDossierID} <br/>
+            DOSSIER IDENTIFICATION NO: ${activeDossierID} • PRINTED BY OFFICER: ${printedOfficerName} <br/>
             GENERATED: ${new Date().toLocaleString()} • CONFIDENTIAL OFFICIAL RECORDS COPY
           </div>
         </div>
@@ -1583,13 +1728,13 @@ export const IndividualSearch = ({
             <thead>
               <tr>
                 <th style="width: 4%; text-align: center;">#</th>
-                <th style="width: 20%;">Guest Name / Passport</th>
-                <th style="width: 14%; text-align: center;">Stay Status</th>
-                <th style="width: 12%;">Nationality</th>
-                <th style="width: 22%;">Residence Stay Address</th>
-                <th style="width: 16%;">Visa & Validity</th>
-                <th style="width: 12%;">Local Sponsor</th>
-                <th style="width: 10%; text-align: center;">Remaining</th>
+                <th style="width: 19%;">Passport / Name / DOB</th>
+                <th style="width: 13%; text-align: center;">Stay Status</th>
+                <th style="width: 11%;">Nationality</th>
+                <th style="width: 21%;">Residence Stay Address</th>
+                <th style="width: 17%;">Visa Type / No. & Validity</th>
+                <th style="width: 10%;">Sponsor</th>
+                <th style="width: 8%; text-align: center;">Rem.</th>
               </tr>
             </thead>
             <tbody>
@@ -1611,13 +1756,15 @@ export const IndividualSearch = ({
             <td>
               <div class="font-bold font-mono" style="color: #1e3a8a; font-size: 9pt;">${pp}</div>
               <div style="font-size: 8pt; font-weight: bold; color: #334155;">${m.n || '-'}</div>
+              <div style="font-size: 7.5pt; color: #64748b;">DOB: ${m.dob || '-'}</div>
             </td>
             <td class="text-center">${statusBadgeHtml}</td>
-            <td class="font-bold">${m.nat || '-'}</td>
+            <td class="font-bold">${m.nat || '-'} (${m.gender || '-'})</td>
             <td>${m.loc || '-'}</td>
             <td>
               <div class="font-bold">${m.visa || '-'}</div>
-              <div style="font-size: 7.5pt; color: #64748b;">${m.start} to ${m.end}</div>
+              <div style="font-size: 7.5pt; color: #1e3a8a; font-weight: bold;">No: ${m.visaNumber || '-'}</div>
+              <div style="font-size: 7.5pt; color: #64748b;">${m.start || '-'} to ${m.end || '-'}</div>
             </td>
             <td>${m.agent || '-'}</td>
             <td class="text-center font-bold font-mono">
@@ -1636,12 +1783,13 @@ export const IndividualSearch = ({
         <table class="signature-table">
           <tr>
             <td style="width: 33%;">
-              <div style="border-top: 1px solid #94a3b8; padding-top: 8px; font-weight: bold; font-size: 9pt;">Prepared By</div>
-              <div style="font-size: 8pt; color: #64748b; margin-top: 3px;">Immigration Investigator</div>
+              <div style="border-top: 1px solid #94a3b8; padding-top: 8px; font-weight: bold; font-size: 9pt;">Prepared & Printed By</div>
+              <div style="font-size: 8.5pt; font-weight: bold; color: #1e3a8a; margin-top: 4px;">${printedOfficerName}</div>
+              <div style="font-size: 8pt; color: #64748b; margin-top: 2px;">${printedOfficerRole}</div>
             </td>
             <td style="width: 33%;">
               <div style="border-top: 1px solid #94a3b8; padding-top: 8px; font-weight: bold; font-size: 9pt;">Verified By</div>
-              <div style="font-size: 8pt; color: #64748b; margin-top: 3px;">Duty Commander</div>
+              <div style="font-size: 8pt; color: #64748b; margin-top: 3px;">Duty Commander / Supervisor</div>
             </td>
             <td style="width: 34%;">
               <div class="stamp-box">
@@ -1665,7 +1813,7 @@ export const IndividualSearch = ({
         .filter(r => r.passport.trim().toUpperCase() === pp.toUpperCase())
         .sort((a, b) => parseTimestamp(b.timestamp) - parseTimestamp(a.timestamp));
 
-      const personCheckingHistory: any[] = [];
+      const remDays = getRemainingDaysNum(bio.end);
 
       htmlContent += `
         <div class="dossier-header">
@@ -1675,7 +1823,7 @@ export const IndividualSearch = ({
             <span class="dossier-title-badge">CONFIDENTIAL INVESTIGATION RECORD</span>
           </div>
           <div class="meta-info">
-            DOSSIER IDENTIFICATION NO: ${activeDossierID} <br/>
+            DOSSIER IDENTIFICATION NO: ${activeDossierID} • PRINTED BY: ${printedOfficerName} <br/>
             Dossier Record #${idx + 1} of ${selectedPassports.length} • Generated on ${new Date().toLocaleString()}
           </div>
         </div>
@@ -1685,7 +1833,7 @@ export const IndividualSearch = ({
             <tr>
               <td style="width: 50%;">
                 <div class="label">Passport Number</div>
-                <div class="value" style="font-size: 10pt; color: #1e3a8a;">🛂 ${pp}</div>
+                <div class="value" style="font-size: 10pt; color: #1e3a8a;">🛂 ${pp}${bio.previousPassport ? ` (Prev: ${bio.previousPassport})` : ''}</div>
               </td>
               <td style="width: 50%;">
                 <div class="label">Full Name</div>
@@ -1694,12 +1842,38 @@ export const IndividualSearch = ({
             </tr>
             <tr>
               <td>
-                <div class="label">Nationality & Gender</div>
-                <div class="value">🌐 ${bio.nat || '-'} (${bio.gender === 'M' ? 'MALE' : 'FEMALE'})</div>
+                <div class="label">Date of Birth (DOB)</div>
+                <div class="value">🎂 ${bio.dob || '-'}</div>
               </td>
               <td>
-                <div class="label">Visa Category & Validity</div>
-                <div class="value">📅 ${bio.visa || '-'} (${bio.start} to ${bio.end})</div>
+                <div class="label">Nationality & Gender</div>
+                <div class="value">🌐 ${bio.nat || '-'} (${bio.gender === 'M' ? 'MALE' : bio.gender === 'F' ? 'FEMALE' : bio.gender || '-'})</div>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <div class="label">Visa Category</div>
+                <div class="value">📄 ${bio.visa || '-'}</div>
+              </td>
+              <td>
+                <div class="label">Visa Number</div>
+                <div class="value font-mono" style="color: #1e3a8a;">🔢 ${bio.visaNumber || '-'}</div>
+              </td>
+            </tr>
+            <tr>
+              <td colspan="2">
+                <div class="label">Stay Validity Schedule</div>
+                <div class="value">📅 ${bio.start || '-'} to ${bio.end || '-'} (${bio.allowed || '-'} Days | Rem: ${remDays} Days)</div>
+              </td>
+            </tr>
+            <tr>
+              <td>
+                <div class="label">Purpose of Visit</div>
+                <div class="value">${bio.purposeOfVisit || '-'}</div>
+              </td>
+              <td>
+                <div class="label">Carrier Vehicle & Route</div>
+                <div class="value">${bio.vInfo || '-'} (${bio.arrivedFrom || '-'} ➔ ${bio.departedTo || '-'})</div>
               </td>
             </tr>
             <tr>
@@ -1741,10 +1915,10 @@ export const IndividualSearch = ({
             <thead>
               <tr>
                 <th style="width: 5%; text-align: center;">#</th>
-                <th style="width: 20%;">Timestamp</th>
-                <th style="width: 10%; text-align: center;">Direction</th>
-                <th style="width: 25%;">Visa & Stay Schedule</th>
-                <th style="width: 25%;">Stay Address</th>
+                <th style="width: 18%;">Timestamp</th>
+                <th style="width: 9%; text-align: center;">Dir</th>
+                <th style="width: 26%;">Visa Type / Visa No. & Schedule</th>
+                <th style="width: 27%;">Stay Address & Vehicle / Route</th>
                 <th style="width: 15%;">Registered Officer</th>
               </tr>
             </thead>
@@ -1758,7 +1932,7 @@ export const IndividualSearch = ({
           </tr>
         `;
       } else {
-        personLogs.slice(0, 10).forEach((log, lIdx) => {
+        personLogs.slice(0, 12).forEach((log, lIdx) => {
           htmlContent += `
             <tr>
               <td class="text-center">${lIdx + 1}</td>
@@ -1767,10 +1941,14 @@ export const IndividualSearch = ({
                 <span class="${log.mode === 'IN' ? 'badge-green' : 'badge-red'}">${log.mode}</span>
               </td>
               <td>
-                <div class="font-bold" style="font-size: 8pt;">${log.visaType}</div>
-                ${log.stayFrom ? `<div style="font-size: 7.5pt; color: #64748b; margin-top: 2px;">${log.stayFrom} to ${log.stayTo}</div>` : ''}
+                <div class="font-bold" style="font-size: 8pt;">${log.visaType || '-'}</div>
+                <div class="font-mono" style="font-size: 7.5pt; color: #1e3a8a; font-weight: bold;">No: ${log.visaNumber || (log as any).visaNo || '-'}</div>
+                ${log.stayFrom ? `<div style="font-size: 7.5pt; color: #64748b; margin-top: 2px;">${log.stayFrom} to ${log.stayTo} (${log.totalDays || '-'}d)</div>` : ''}
               </td>
-              <td style="font-size: 8pt;">${log.address || '-'}</td>
+              <td style="font-size: 8pt;">
+                <div>${log.address || '-'}</div>
+                ${log.vehicleInfo || log.arrivedFrom || log.departedTo ? `<div style="font-size: 7pt; color: #64748b; margin-top: 2px;">${log.vehicleInfo || ''} ${log.arrivedFrom || log.departedTo ? `(${log.arrivedFrom || '-'} ➔ ${log.departedTo || '-'})` : ''}</div>` : ''}
+              </td>
               <td style="font-size: 8pt; font-weight: bold; color: #475569;">${log.officialTitle || ''} ${log.officialName || 'System'}</td>
             </tr>
           `;
@@ -1782,54 +1960,13 @@ export const IndividualSearch = ({
           </table>
         </div>
 
-        <!-- Verification annals -->
-        ${personCheckingHistory.length > 0 ? `
-          <h3>🔍 Physical Verification Annals</h3>
-          <div class="table-responsive">
-            <table>
-              <thead>
-                <tr>
-                  <th style="width: 5%; text-align: center;">#</th>
-                  <th style="width: 20%;">Check Date</th>
-                  <th style="width: 22%;">Verified Status</th>
-                  <th style="width: 35%;">Confirmed Address</th>
-                  <th style="width: 18%;">Verifier</th>
-                </tr>
-              </thead>
-              <tbody>
-        ` : ''}
-      `;
-
-      if (personCheckingHistory.length > 0) {
-        personCheckingHistory.forEach((ch, cIdx) => {
-          const isNotMatch = ch.status?.includes('NOT');
-          htmlContent += `
-            <tr>
-              <td class="text-center">${cIdx + 1}</td>
-              <td class="font-mono" style="font-size: 8pt;">${ch.checkDate}</td>
-              <td class="font-bold">
-                <span class="${isNotMatch ? 'badge-red' : 'badge-green'}">${ch.status}</span>
-              </td>
-              <td style="font-size: 8pt;">${ch.confirmedAddress || '-'}</td>
-              <td style="font-size: 8pt; font-weight: bold; color: #475569;">${ch.officerTitle || ''} ${ch.officerName || 'Officer'}</td>
-            </tr>
-          `;
-        });
-
-        htmlContent += `
-              </tbody>
-            </table>
-          </div>
-        `;
-      }
-
-      htmlContent += `
         <!-- Signatures on Individual Page -->
         <table class="signature-table">
           <tr>
             <td style="width: 50%;">
               <div style="border-top: 1px solid #cbd5e1; padding-top: 8px; font-weight: bold; font-size: 8.5pt;">Prepared & Authenticated By</div>
-              <div style="font-size: 8pt; color: #64748b; margin-top: 2px;">Investigation Analyst Officer</div>
+              <div style="font-size: 8.5pt; font-weight: bold; color: #1e3a8a; margin-top: 4px;">${printedOfficerName}</div>
+              <div style="font-size: 8pt; color: #64748b; margin-top: 2px;">${printedOfficerRole}</div>
             </td>
             <td style="width: 50%;">
               <div style="border-top: 1px solid #cbd5e1; padding-top: 8px; font-weight: bold; font-size: 8.5pt;">Reviewed & Certified By</div>
@@ -1879,10 +2016,13 @@ export const IndividualSearch = ({
     const styleTags = Array.from(document.querySelectorAll('style'));
     const originalStyles = styleTags.map(tag => ({ tag, html: tag.innerHTML }));
 
-    // Temporarily replace oklch(...) colors inside styles to prevent html2canvas crashes!
+    // Temporarily replace oklch/oklab/color-mix colors inside styles to prevent html2canvas crashes!
     styleTags.forEach(tag => {
-      if (tag.innerHTML.includes('oklch')) {
-        tag.innerHTML = tag.innerHTML.replace(/oklch\([^)]+\)/g, 'rgb(75, 85, 99)');
+      if (tag.innerHTML.includes('oklch') || tag.innerHTML.includes('oklab') || tag.innerHTML.includes('color-mix')) {
+        tag.innerHTML = tag.innerHTML
+          .replace(/oklch\([^)]+\)/g, 'rgb(75, 85, 99)')
+          .replace(/oklab\([^)]+\)/g, 'rgb(241, 245, 249)')
+          .replace(/color-mix\([^)]+\)/g, 'rgba(0, 0, 0, 0.08)');
       }
     });
 
@@ -1975,8 +2115,11 @@ export const IndividualSearch = ({
             <div>
               <h2 className="text-lg sm:text-2xl font-black text-gray-800 uppercase tracking-tight flex items-center gap-2 flex-wrap">
                 Investigation Center <span className="text-[10px] sm:text-xs bg-indigo-100 text-indigo-900 px-2 sm:px-2.5 py-0.5 sm:py-1 rounded-full font-black">စုံစမ်းစစ်ဆေးရေးနှင့် စိစစ်မှုဗဟို</span>
+                <span className="inline-flex items-center gap-1.5 text-[10px] sm:text-xs bg-emerald-50 text-emerald-900 border border-emerald-200 px-2.5 py-1 rounded-full font-black">
+                  <UserCheck size={13} className="text-emerald-700" /> Printed Officer: {printedOfficerName}
+                </span>
               </h2>
-              <p className="text-gray-400 text-[10px] sm:text-xs font-bold font-mono uppercase mt-0.5 sm:mt-1">Multi-person suspect check, visa validations, and stay history logs audit</p>
+              <p className="text-gray-400 text-[10px] sm:text-xs font-bold font-mono uppercase mt-0.5 sm:mt-1">Multi-person suspect verification, DOB & visa number intelligence, and official dossier printing</p>
             </div>
           </div>
 
@@ -1985,7 +2128,7 @@ export const IndividualSearch = ({
               type="text"
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Passport, Name, Nationality သို့မဟုတ် Stay Address ဖြင့် ရှာရန်..."
+              placeholder="Passport, Prev. PP, Name, DOB, Visa No., Nationality သို့မဟုတ် Address ဖြင့် ရှာရန်..."
               className="input-field pl-10 sm:pl-11 pr-4 py-2.5 sm:py-3.5 text-xs sm:text-sm bg-slate-50 border-2 border-slate-200 rounded-xl sm:rounded-2xl focus:bg-white focus:border-indigo-600 transition-all font-bold placeholder-gray-400 text-slate-800 w-full"
             />
             <Search size={18} className="absolute left-3.5 top-3 sm:top-4 text-indigo-900" />
@@ -2006,11 +2149,16 @@ export const IndividualSearch = ({
                   <div
                     key={person.passport ? `${person.passport}-${idx}` : `p-${idx}`}
                     onClick={() => addPassportToGroup(person.passport)}
-                    className="p-3.5 flex justify-between items-center hover:bg-indigo-50/50 cursor-pointer transition-colors border-b last:border-0"
+                    className="p-3.5 flex justify-between items-center hover:bg-indigo-50/50 cursor-pointer transition-colors border-b last:border-0 gap-3"
                   >
-                    <div className="flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3 flex-wrap">
+                    <div className="flex flex-col gap-1 flex-1 min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-extrabold text-indigo-900 text-sm font-mono tracking-tight bg-indigo-50 px-2 py-1 rounded-lg border border-indigo-100">{person.passport}</span>
+                        {person.previousPassport && (
+                          <span className="text-[9.5px] font-mono font-bold text-amber-800 bg-amber-50 px-2 py-0.5 rounded border border-amber-200">
+                            Prev: {person.previousPassport}
+                          </span>
+                        )}
                         <span className="font-black text-slate-800 uppercase text-xs">{person.fullname}</span>
                         
                         {/* Status Badge */}
@@ -2030,16 +2178,24 @@ export const IndividualSearch = ({
                           </span>
                         )}
                       </div>
-                      {person.address && (
-                        <span className="text-[10px] text-slate-500 font-bold flex items-center gap-1 truncate max-w-[220px]" title={person.address}>
-                          <MapPin size={10} className="text-indigo-500 shrink-0" /> {person.address}
+                      <div className="flex items-center gap-2.5 flex-wrap text-[10px]">
+                        <span className="font-mono font-bold text-slate-700 bg-slate-100 px-2 py-0.5 rounded border border-slate-200">
+                          DOB: {person.dob || '-'}
                         </span>
-                      )}
-                      {statusInfo.timeText && (
-                        <span className="text-[9.5px] font-mono font-bold text-indigo-700 bg-indigo-50/80 px-2 py-0.5 rounded border border-indigo-100">
-                          {statusInfo.timeText}
+                        <span className="font-mono font-bold text-indigo-900 bg-indigo-50 px-2 py-0.5 rounded border border-indigo-200">
+                          Visa: {person.visaType || '-'} {person.visaNumber ? `• No: ${person.visaNumber}` : ''}
                         </span>
-                      )}
+                        {person.address && (
+                          <span className="text-slate-500 font-bold flex items-center gap-1 truncate max-w-[240px]" title={person.address}>
+                            <MapPin size={10} className="text-indigo-500 shrink-0" /> {person.address}
+                          </span>
+                        )}
+                        {statusInfo.timeText && (
+                          <span className="text-[9.5px] font-mono font-bold text-indigo-700 bg-indigo-50/80 px-2 py-0.5 rounded border border-indigo-100">
+                            {statusInfo.timeText}
+                          </span>
+                        )}
+                      </div>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
                       <span className="text-[10px] uppercase font-black px-2.5 py-1 rounded-full bg-slate-100 text-slate-600">
@@ -2181,6 +2337,7 @@ export const IndividualSearch = ({
                               <span className="text-[9px] font-bold text-slate-400 font-mono">#{idx + 1}</span>
                               <div className="font-black text-indigo-950 text-sm font-mono tracking-tight">{m.p}</div>
                               <div className="font-bold text-slate-800 uppercase text-xs mt-0.5">{m.n}</div>
+                              <div className="text-[10px] font-mono font-bold text-slate-500 mt-0.5">DOB: {m.dob || '-'}</div>
                             </div>
                             <div className="text-right">
                               {rem < 0 ? (
@@ -2197,12 +2354,14 @@ export const IndividualSearch = ({
 
                           <div className="grid grid-cols-2 gap-2 text-[11px] pt-1 border-t border-slate-200/60">
                             <div>
-                              <span className="text-[9px] font-bold text-slate-400 block uppercase">Nationality</span>
+                              <span className="text-[9px] font-bold text-slate-400 block uppercase">Nationality / Sponsor</span>
                               <span className="font-bold text-slate-700 uppercase">{m.nat} ({m.gender === 'M' ? 'M' : m.gender === 'F' ? 'F' : '-'})</span>
+                              {m.agent && <div className="text-[9px] text-indigo-800 font-bold mt-0.5">Sponsor: {m.agent}</div>}
                             </div>
                             <div>
-                              <span className="text-[9px] font-bold text-slate-400 block uppercase">Visa & Dates</span>
-                              <span className="font-bold text-slate-700 uppercase">{m.visa}</span>
+                              <span className="text-[9px] font-bold text-slate-400 block uppercase">Visa, No. & Dates</span>
+                              <span className="font-bold text-slate-700 uppercase">{m.visa || '-'}</span>
+                              <div className="text-[9.5px] font-mono font-bold text-indigo-950">No: {m.visaNumber || '-'}</div>
                               <div className="text-[9px] font-mono text-indigo-700">{m.start} ➔ {m.end}</div>
                             </div>
                             <div className="col-span-2">
@@ -2243,10 +2402,10 @@ export const IndividualSearch = ({
                       <thead className="bg-slate-50 border-b font-black text-slate-500 uppercase text-[9px] tracking-wide">
                         <tr>
                           <th className="p-3.5 text-center">Sr. No.</th>
-                          <th className="p-3.5">Passport / Name</th>
+                          <th className="p-3.5">Passport / Name / DOB</th>
                           <th className="p-3.5">Nationality / Gender</th>
-                          <th className="p-3.5">Stay Address Location</th>
-                          <th className="p-3.5">Visa / Duration</th>
+                          <th className="p-3.5">Stay Address & Sponsor</th>
+                          <th className="p-3.5">Visa / Visa No. / Duration</th>
                           <th className="p-3.5 text-center">Remaining Days</th>
                           <th className="p-3.5 text-center">Days Stayed</th>
                           <th className="p-3.5 text-center">Actions Console</th>
@@ -2261,20 +2420,25 @@ export const IndividualSearch = ({
                               <td className="p-3.5 text-center font-mono font-bold text-slate-400">{idx + 1}</td>
                               <td className="p-3.5">
                                 <div className="font-black text-indigo-950 font-mono tracking-tight">{m.p}</div>
-                                <div className="text-[11px] text-slate-600 font-bold uppercase mt-0.5">{m.n}</div>
+                                <div className="text-[11px] text-slate-700 font-bold uppercase mt-0.5">{m.n}</div>
+                                <div className="text-[10px] font-mono text-slate-500 mt-0.5">DOB: {m.dob || '-'}</div>
                               </td>
                               <td className="p-3.5">
                                 <div className="uppercase text-slate-800">{m.nat}</div>
                                 <div className="text-[10px] text-slate-400 mt-0.5">{m.gender === 'M' ? 'MALE' : m.gender === 'F' ? 'FEMALE' : '-'}</div>
                               </td>
-                              <td className="p-3.5 max-w-[220px]">
+                              <td className="p-3.5 max-w-[240px]">
                                 <div className="truncate text-slate-800 leading-tight" title={m.loc}>{m.loc}</div>
                                 {m.stayDescription && (
-                                  <div className="text-[9px] text-slate-400 italic mt-0.5 truncate max-w-[200px]">🏡 {m.stayDescription}</div>
+                                  <div className="text-[9px] text-slate-400 italic mt-0.5 truncate max-w-[220px]">🏡 {m.stayDescription}</div>
+                                )}
+                                {m.agent && (
+                                  <div className="text-[9px] text-indigo-800 font-bold mt-0.5 truncate">Sponsor: {m.agent}</div>
                                 )}
                               </td>
                               <td className="p-3.5">
-                                <div className="uppercase text-[11px]">{m.visa}</div>
+                                <div className="uppercase text-[11px] text-slate-900">{m.visa || '-'}</div>
+                                <div className="text-[10px] font-mono font-black text-indigo-950 mt-0.5">No: {m.visaNumber || '-'}</div>
                                 <div className="text-[10px] font-mono text-indigo-700 mt-0.5">{m.start} ➔ {m.end}</div>
                               </td>
                               <td className="p-3.5 text-center font-mono">
@@ -2389,7 +2553,7 @@ export const IndividualSearch = ({
                   အုပ်စုလိုက် အချက်အလက် ခြုံငုံနှိုင်းယှဥ်စိစစ်ရေးဇယား (Group Overview Comparison Matrix)
                 </h3>
                 <p className="text-gray-400 text-[10px] sm:text-xs font-bold uppercase font-mono mt-0.5">
-                  Consolidated look of all {selectedPassports.length} selected investigated profiles
+                  Consolidated look of all {selectedPassports.length} selected investigated profiles • Printed Officer: <span className="text-indigo-900">{printedOfficerName}</span>
                 </p>
               </div>
 
@@ -2430,7 +2594,7 @@ export const IndividualSearch = ({
             {/* Mobile Cards for Group Overview */}
             <div className="block md:hidden space-y-3">
               {selectedPassports.map((pp, index) => {
-                const m = computedMovementMap[pp] || { p: pp, n: '-', nat: '-', gender: '-', loc: '-', visa: '-', start: '-', end: '-', allowed: '-', agent: '', contact: '', stillPermittedStatus: '' };
+                const m = computedMovementMap[pp] || { p: pp, n: '-', dob: '-', nat: '-', gender: '-', loc: '-', visa: '-', visaNumber: '-', start: '-', end: '-', allowed: '-', agent: '', contact: '' };
                 const rem = getRemainingDaysNum(m.end);
                 const statusInfo = getGuestStayStatus(pp, computedMovementMap);
                 return (
@@ -2440,6 +2604,7 @@ export const IndividualSearch = ({
                         <span className="text-[9px] font-bold text-slate-400 font-mono">#{index + 1}</span>
                         <div className="font-black text-indigo-900 text-sm font-mono tracking-tight">{pp}</div>
                         <div className="font-bold text-slate-800 uppercase text-xs mt-0.5">{m.n}</div>
+                        <div className="text-[10px] font-mono font-bold text-slate-500 mt-0.5">DOB: {m.dob || '-'}</div>
                       </div>
                       <div className="text-right flex flex-col items-end gap-1">
                         {rem < 0 ? (
@@ -2476,33 +2641,26 @@ export const IndividualSearch = ({
                         <span className="font-bold text-slate-700 uppercase">{m.nat} ({m.gender || '-'})</span>
                       </div>
                       <div>
-                        <span className="text-[9px] font-bold text-slate-400 block uppercase">Visa & Validity</span>
-                        <span className="font-bold text-slate-700 uppercase">{m.visa}</span>
-                        <div className="text-[9px] text-gray-400 font-mono">{m.start} to {m.end}</div>
+                        <span className="text-[9px] font-bold text-slate-400 block uppercase">Visa, No. & Validity</span>
+                        <span className="font-bold text-slate-700 uppercase">{m.visa || '-'}</span>
+                        <div className="text-[9.5px] font-mono font-bold text-indigo-950">No: {m.visaNumber || '-'}</div>
+                        <div className="text-[9px] text-gray-500 font-mono">{m.start} to {m.end}</div>
+                      </div>
+                      <div>
+                        <span className="text-[9px] font-bold text-slate-400 block uppercase">Purpose / Transport</span>
+                        <span className="font-semibold text-slate-700">{m.purposeOfVisit || '-'}</span>
+                        {(m.vInfo || m.arrivedFrom || m.departedTo) && (
+                          <div className="text-[9px] font-mono text-slate-500">{m.vInfo || '-'} ({m.arrivedFrom || '-'} ➔ {m.departedTo || '-'})</div>
+                        )}
                       </div>
                       <div className="col-span-2">
                         <span className="text-[9px] font-bold text-slate-400 block uppercase">Registered Address</span>
                         <span className="font-semibold text-slate-800">{m.loc}</span>
+                        {m.stayDescription && <div className="text-[9px] text-slate-500 italic">{m.stayDescription}</div>}
                       </div>
-                      <div>
+                      <div className="col-span-2">
                         <span className="text-[9px] font-bold text-slate-400 block uppercase">Sponsor Agent</span>
                         <span className="font-bold text-indigo-950 uppercase">{m.agent || '-'}</span>
-                      </div>
-                      <div>
-                        <span className="text-[9px] font-bold text-slate-400 block uppercase">Permit Status</span>
-                        {normalizePermitStatus(m.stillPermittedStatus) === 'နေထိုင်ခွင့်ကျထားသောသူ' ? (
-                          <span className="text-[9px] font-black uppercase text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded-lg border border-emerald-200 inline-block">
-                            PERMITTED
-                          </span>
-                        ) : normalizePermitStatus(m.stillPermittedStatus) === 'နေထိုင်ခွင့် မလျှောက်ထားသေးသူ' ? (
-                          <span className="text-[9px] font-black uppercase text-rose-800 bg-rose-50 px-2 py-0.5 rounded-lg border border-rose-200 inline-block">
-                            NOT PERMITTED
-                          </span>
-                        ) : (
-                          <span className="text-[9px] font-black uppercase text-slate-600 bg-slate-100 px-2 py-0.5 rounded border inline-block">
-                            CONFIRMED
-                          </span>
-                        )}
                       </div>
                     </div>
                   </div>
@@ -2516,26 +2674,31 @@ export const IndividualSearch = ({
                 <thead className="bg-slate-50 border-b font-black text-slate-500 uppercase text-[9px] tracking-wide">
                   <tr>
                     <th className="p-3.5 text-center">Sr.</th>
-                    <th className="p-3.5">Passport</th>
+                    <th className="p-3.5">Passport / DOB</th>
                     <th className="p-3.5">Full Name</th>
                     <th className="p-3.5 text-center">Stay Status (အခြေအနေ)</th>
                     <th className="p-3.5">Nationality</th>
                     <th className="p-3.5">Registered Address</th>
                     <th className="p-3.5">Sponsor Agent (လာခေါ်သူ)</th>
-                    <th className="p-3.5">Visa & Validity</th>
+                    <th className="p-3.5">Visa / Visa No. / Validity</th>
                     <th className="p-3.5 text-center">Remaining Days</th>
-                    <th className="p-3.5 text-center">Permit Verification</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 font-bold text-slate-700 bg-white">
                   {selectedPassports.map((pp, index) => {
-                    const m = computedMovementMap[pp] || { p: pp, n: '-', nat: '-', gender: '-', loc: '-', visa: '-', start: '-', end: '-', allowed: '-', agent: '', contact: '', stillPermittedStatus: '' };
+                    const m = computedMovementMap[pp] || { p: pp, n: '-', dob: '-', nat: '-', gender: '-', loc: '-', visa: '-', visaNumber: '-', start: '-', end: '-', allowed: '-', agent: '', contact: '' };
                     const rem = getRemainingDaysNum(m.end);
                     const statusInfo = getGuestStayStatus(pp, computedMovementMap);
                     return (
                       <tr key={`${pp}-${index}`} className="hover:bg-slate-50/50 transition-colors">
                         <td className="p-3.5 text-center font-mono text-slate-400">{index + 1}</td>
-                        <td className="p-3.5 font-black text-indigo-900 font-mono tracking-tight">{pp}</td>
+                        <td className="p-3.5 font-mono">
+                          <div className="font-black text-indigo-900 tracking-tight">{pp}</div>
+                          <div className="text-[10px] text-slate-500 mt-0.5">DOB: {m.dob || '-'}</div>
+                          {m.previousPassport && (
+                            <div className="text-[9px] text-amber-700 mt-0.5">Prev: {m.previousPassport}</div>
+                          )}
+                        </td>
                         <td className="p-3.5 uppercase text-slate-800 text-[11px]">{m.n}</td>
                         <td className="p-3.5 text-center">
                           {statusInfo.isStillIn ? (
@@ -2556,14 +2719,21 @@ export const IndividualSearch = ({
                           )}
                         </td>
                         <td className="p-3.5 uppercase">{m.nat} ({m.gender || '-'})</td>
-                        <td className="p-3.5 max-w-[180px] truncate" title={m.loc}>{m.loc}</td>
+                        <td className="p-3.5 max-w-[200px]">
+                          <div className="truncate text-slate-800" title={m.loc}>{m.loc}</div>
+                          {m.stayDescription && (
+                            <div className="text-[9px] text-slate-400 italic truncate" title={m.stayDescription}>{m.stayDescription}</div>
+                          )}
+                        </td>
                         <td className="p-3.5 uppercase text-indigo-950 font-black">
                           <div>{m.agent || '-'}</div>
                           {m.contact && <div className="text-[9px] text-slate-400 font-mono mt-0.5">{m.contact}</div>}
                         </td>
                         <td className="p-3.5 font-mono text-[10px]">
-                          <div>{m.visa}</div>
+                          <div className="text-slate-900 font-black">{m.visa || '-'}</div>
+                          <div className="text-indigo-900 font-bold mt-0.5">No: {m.visaNumber || '-'}</div>
                           <div className="text-gray-400 mt-0.5">{m.start} to {m.end}</div>
+                          {m.purposeOfVisit && <div className="text-[9px] text-slate-500 font-sans mt-0.5">Purpose: {m.purposeOfVisit}</div>}
                         </td>
                         <td className="p-3.5 text-center font-mono">
                           {rem < 0 ? (
@@ -2573,21 +2743,6 @@ export const IndividualSearch = ({
                           ) : (
                             <span className="text-[10px] font-black text-emerald-800 bg-emerald-50 px-2 py-0.5 rounded border border-emerald-200">
                               {rem} Days
-                            </span>
-                          )}
-                        </td>
-                        <td className="p-3.5 text-center">
-                          {normalizePermitStatus(m.stillPermittedStatus) === 'နေထိုင်ခွင့်ကျထားသောသူ' ? (
-                            <span className="text-[9px] font-black uppercase text-emerald-800 bg-emerald-50 px-2 py-1 rounded-lg border border-emerald-200">
-                              PERMITTED
-                            </span>
-                          ) : normalizePermitStatus(m.stillPermittedStatus) === 'နေထိုင်ခွင့် မလျှောက်ထားသေးသူ' ? (
-                            <span className="text-[9px] font-black uppercase text-rose-800 bg-rose-50 px-2 py-1 rounded-lg border border-rose-200">
-                              NOT PERMITTED
-                            </span>
-                          ) : (
-                            <span className="text-[9px] font-black uppercase text-slate-600 bg-slate-100 px-2 py-1 rounded border">
-                              CONFIRMED
                             </span>
                           )}
                         </td>
@@ -2611,11 +2766,6 @@ export const IndividualSearch = ({
               const personLogs = records
                 .filter(r => r.passport.trim().toUpperCase() === pp.toUpperCase())
                 .sort((a, b) => parseTimestamp(b.timestamp) - parseTimestamp(a.timestamp));
-
-              // Checking history logs for this person
-              const personCheckingHistory: any[] = [];
-
-              const latestCheck = personCheckingHistory[0] || null;
 
               return (
                 <div key={`${pp}-${ppIdx}`} className="card shadow-lg bg-white border border-slate-100 rounded-2xl sm:rounded-3xl overflow-hidden">
@@ -2647,7 +2797,12 @@ export const IndividualSearch = ({
                             );
                           })()}
                         </div>
-                        <p className="text-[9px] sm:text-[10px] text-indigo-200 uppercase font-mono tracking-wider sm:tracking-widest mt-0.5">PASSPORT: {pp} • {matchedLog.nat}</p>
+                        <p className="text-[9px] sm:text-[10px] text-indigo-200 uppercase font-mono tracking-wider sm:tracking-widest mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                          <span>PASSPORT: {pp}</span>
+                          <span>• DOB: {matchedLog.dob || '-'}</span>
+                          <span>• VISA NO: {matchedLog.visaNumber || '-'}</span>
+                          <span>• {matchedLog.nat}</span>
+                        </p>
                       </div>
                     </div>
 
@@ -2679,23 +2834,41 @@ export const IndividualSearch = ({
                     {/* Demographics Block */}
                     <div className="bg-slate-50/50 p-4 sm:p-5 rounded-2xl border border-slate-100 text-xs space-y-3 sm:space-y-4">
                       <h5 className="font-black uppercase text-indigo-900 tracking-wider border-b pb-2 mb-2 text-xs">Demographic Profile / ကိုယ်ရေးရာဇဝင်</h5>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-4">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 sm:gap-3.5">
                         <div>
                           <span className="text-[9px] sm:text-[10px] font-black text-slate-400 block uppercase tracking-wider">Passport Number</span>
                           <span className="font-extrabold font-mono text-indigo-950 uppercase">{pp}</span>
+                          {matchedLog.previousPassport && (
+                            <span className="flex items-center gap-1 text-[9.5px] font-mono font-bold text-amber-700 mt-0.5">
+                              <Link2 size={10} /> Prev: {matchedLog.previousPassport}
+                            </span>
+                          )}
                         </div>
                         <div>
-                          <span className="text-[9px] sm:text-[10px] font-black text-slate-400 block uppercase tracking-wider">Nationality / Gender</span>
-                          <span className="font-extrabold uppercase text-slate-700">{matchedLog.nat} ({matchedLog.gender || 'Unknown'})</span>
+                          <span className="text-[9px] sm:text-[10px] font-black text-slate-400 block uppercase tracking-wider">Date of Birth (DOB)</span>
+                          <span className="font-extrabold font-mono text-slate-800 flex items-center gap-1">
+                            <Calendar size={11} className="text-indigo-500" /> {matchedLog.dob || '-'}
+                          </span>
                         </div>
                         <div className="sm:col-span-2">
                           <span className="text-[9px] sm:text-[10px] font-black text-slate-400 block uppercase tracking-wider">Full Guest Name</span>
                           <span className="font-black uppercase text-slate-800">{matchedLog.n}</span>
                         </div>
+                        <div>
+                          <span className="text-[9px] sm:text-[10px] font-black text-slate-400 block uppercase tracking-wider">Nationality / Gender</span>
+                          <span className="font-extrabold uppercase text-slate-700">{matchedLog.nat} ({matchedLog.gender || 'Unknown'})</span>
+                        </div>
+                        <div>
+                          <span className="text-[9px] sm:text-[10px] font-black text-slate-400 block uppercase tracking-wider">Visa Category & No.</span>
+                          <span className="font-extrabold uppercase text-indigo-950 block">{matchedLog.visa || '-'}</span>
+                          <span className="font-mono font-bold text-[10px] text-indigo-700">No: {matchedLog.visaNumber || '-'}</span>
+                        </div>
                         <div className="sm:col-span-2">
-                          <span className="text-[9px] sm:text-[10px] font-black text-slate-400 block uppercase tracking-wider">Stay Allowed validity</span>
-                          <span className="font-bold text-slate-700 block">{matchedLog.start} ➔ {matchedLog.end}</span>
-                          <span className="text-[10px] text-indigo-600 font-extrabold mt-0.5">({matchedLog.allowed} Days permitted)</span>
+                          <span className="text-[9px] sm:text-[10px] font-black text-slate-400 block uppercase tracking-wider">Stay Allowed Validity</span>
+                          <span className="font-bold text-slate-700 block font-mono">{matchedLog.start || '-'} ➔ {matchedLog.end || '-'}</span>
+                          <span className="text-[10px] text-indigo-600 font-extrabold mt-0.5 inline-flex items-center gap-1">
+                            <Clock size={10} /> ({matchedLog.allowed || '-'} Days permitted • {getRemainingDaysNum(matchedLog.end)} Days left)
+                          </span>
                         </div>
                         <div>
                           <span className="text-[9px] sm:text-[10px] font-black text-slate-400 block uppercase tracking-wider">Sponsor Agent (လာခေါ်သူ)</span>
@@ -2705,6 +2878,28 @@ export const IndividualSearch = ({
                           <span className="text-[9px] sm:text-[10px] font-black text-slate-400 block uppercase tracking-wider">Sponsor Contact Details</span>
                           <span className="font-bold font-mono text-slate-600 block">{matchedLog.contact || '-'}</span>
                         </div>
+                        <div>
+                          <span className="text-[9px] sm:text-[10px] font-black text-slate-400 block uppercase tracking-wider">Transport & Route</span>
+                          <span className="font-bold text-slate-700 flex items-center gap-1">
+                            <Truck size={11} className="text-slate-400 shrink-0" /> {matchedLog.vInfo || '-'}
+                          </span>
+                          {(matchedLog.arrivedFrom || matchedLog.departedTo) && (
+                            <span className="text-[9.5px] font-mono text-slate-500 flex items-center gap-1 mt-0.5">
+                              <Plane size={10} className="text-slate-400 shrink-0" /> {matchedLog.arrivedFrom || '-'} ➔ {matchedLog.departedTo || '-'}
+                            </span>
+                          )}
+                        </div>
+                        <div>
+                          <span className="text-[9px] sm:text-[10px] font-black text-slate-400 block uppercase tracking-wider">Last Registered Officer</span>
+                          <span className="font-bold text-slate-700 block">
+                            {`${matchedLog.offTitle || ''} ${matchedLog.offName || ''}`.trim() || '-'}
+                          </span>
+                        </div>
+                        {matchedLog.dualPassportRemarks && (
+                          <div className="sm:col-span-2 bg-amber-50 border border-amber-200 rounded-xl p-2 text-[10px] font-bold text-amber-900">
+                            Dual Passport Link Note: {matchedLog.dualPassportRemarks}
+                          </div>
+                        )}
                       </div>
                     </div>
 
@@ -2743,15 +2938,47 @@ export const IndividualSearch = ({
                               placeholder="Select or type stay location address (တည်းခိုလိပ်စာ ရွေးရန် သို့မဟုတ် ရိုက်ထည့်ရန်)..."
                             />
                           </div>
+                          <div>
+                            <label className="block text-[9px] font-black uppercase text-slate-500 mb-1">Address Detail Description (နေထိုင်သည့် အကြောင်းအရာအသေးစိတ်)</label>
+                            <input
+                              type="text"
+                              value={inlineStayEdits[pp]?.stayDescription ?? (matchedLog.stayDescription || '')}
+                              onChange={(e) => setInlineStayEdits(prev => ({ ...prev, [pp]: { ...prev[pp], stayDescription: e.target.value } }))}
+                              className="w-full text-xs font-semibold p-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 outline-none"
+                              placeholder="Room / House / Camp detail..."
+                            />
+                          </div>
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                             <div>
                               <label className="block text-[9px] font-black uppercase text-slate-500 mb-1">Visa Type (ဗီဇာအမျိုးအစား)</label>
                               <input
                                 type="text"
                                 value={inlineStayEdits[pp]?.visa ?? (matchedLog.visa || '')}
-                                onChange={(e) => setInlineStayEdits(prev => ({ ...prev, [pp]: { ...prev[pp], visa: e.target.value } }))}
-                                className="w-full text-xs font-semibold p-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 outline-none"
+                                onChange={(e) => setInlineStayEdits(prev => ({ ...prev, [pp]: { ...prev[pp], visa: e.target.value.toUpperCase() } }))}
+                                className="w-full text-xs font-semibold p-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 outline-none uppercase"
                                 placeholder="e.g. BUSINESS"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[9px] font-black uppercase text-slate-500 mb-1">Visa Number (ဗီဇာအမှတ်)</label>
+                              <input
+                                type="text"
+                                value={inlineStayEdits[pp]?.visaNumber ?? (matchedLog.visaNumber || '')}
+                                onChange={(e) => setInlineStayEdits(prev => ({ ...prev, [pp]: { ...prev[pp], visaNumber: e.target.value.toUpperCase() } }))}
+                                className="w-full text-xs font-semibold font-mono p-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 outline-none uppercase"
+                                placeholder="e.g. V-123456"
+                              />
+                            </div>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[9px] font-black uppercase text-slate-500 mb-1">Purpose of Visit (လာရောက်သည့်အကြောင်းရင်း)</label>
+                              <input
+                                type="text"
+                                value={inlineStayEdits[pp]?.purposeOfVisit ?? (matchedLog.purposeOfVisit || '')}
+                                onChange={(e) => setInlineStayEdits(prev => ({ ...prev, [pp]: { ...prev[pp], purposeOfVisit: e.target.value } }))}
+                                className="w-full text-xs font-semibold p-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 outline-none"
+                                placeholder="e.g. Business / Visit"
                               />
                             </div>
                             <div>
@@ -2772,8 +2999,8 @@ export const IndividualSearch = ({
                                 type="text"
                                 value={inlineStayEdits[pp]?.start ?? (matchedLog.start || '')}
                                 onChange={(e) => setInlineStayEdits(prev => ({ ...prev, [pp]: { ...prev[pp], start: e.target.value } }))}
-                                className="w-full text-xs font-semibold p-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 outline-none"
-                                placeholder="YYYY-MM-DD"
+                                className="w-full text-xs font-semibold font-mono p-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 outline-none"
+                                placeholder="DD-MM-YYYY"
                               />
                             </div>
                             <div>
@@ -2782,8 +3009,8 @@ export const IndividualSearch = ({
                                 type="text"
                                 value={inlineStayEdits[pp]?.end ?? (matchedLog.end || '')}
                                 onChange={(e) => setInlineStayEdits(prev => ({ ...prev, [pp]: { ...prev[pp], end: e.target.value } }))}
-                                className="w-full text-xs font-semibold p-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 outline-none"
-                                placeholder="YYYY-MM-DD"
+                                className="w-full text-xs font-semibold font-mono p-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-600 outline-none"
+                                placeholder="DD-MM-YYYY"
                               />
                             </div>
                           </div>
@@ -2799,33 +3026,26 @@ export const IndividualSearch = ({
                           <div>
                             <span className="text-[10px] font-black text-slate-400 block uppercase tracking-wider">Registered Stay Address</span>
                             <p className="font-bold text-slate-800 leading-tight mt-1 bg-white p-2.5 rounded-xl border border-slate-200">{matchedLog.loc || '-'}</p>
+                            {matchedLog.stayDescription && (
+                              <p className="text-[10.5px] font-semibold text-slate-600 italic mt-1 px-1">🏡 {matchedLog.stayDescription}</p>
+                            )}
                           </div>
                           <div className="grid grid-cols-2 gap-2 text-[11px]">
                             <div>
-                              <span className="text-[9px] font-black text-slate-400 block uppercase">Visa Category</span>
-                              <span className="font-extrabold text-indigo-950 uppercase">{matchedLog.visa || '-'}</span>
+                              <span className="text-[9px] font-black text-slate-400 block uppercase">Visa Category & No.</span>
+                              <span className="font-extrabold text-indigo-950 uppercase block">{matchedLog.visa || '-'}</span>
+                              <span className="font-mono font-bold text-[10px] text-indigo-700">No: {matchedLog.visaNumber || '-'}</span>
                             </div>
                             <div>
                               <span className="text-[9px] font-black text-slate-400 block uppercase">Validity Window</span>
-                              <span className="font-bold text-slate-700 block text-[10px]">{matchedLog.start || '-'} ➔ {matchedLog.end || '-'}</span>
+                              <span className="font-bold font-mono text-slate-700 block text-[10px]">{matchedLog.start || '-'} ➔ {matchedLog.end || '-'}</span>
+                              <span className="text-[9.5px] font-bold text-slate-500">{matchedLog.allowed || '-'} Days</span>
                             </div>
-                          </div>
-                          <div>
-                            <span className="text-[10px] font-black text-slate-400 block uppercase tracking-wider font-mono">Permit Validation Status</span>
-                            <div className="mt-1">
-                              {normalizePermitStatus(matchedLog.stillPermittedStatus) === 'နေထိုင်ခွင့်ကျထားသောသူ' ? (
-                                <div className="flex items-center gap-1.5 bg-emerald-50 text-emerald-800 border-2 border-emerald-100 px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-tight block w-max">
-                                  <CheckCircle2 size={13} /> နေထိုင်ခွင့်ကျထားသောသူ
-                                </div>
-                              ) : normalizePermitStatus(matchedLog.stillPermittedStatus) === 'နေထိုင်ခွင့် မလျှောက်ထားသေးသူ' ? (
-                                <div className="flex items-center gap-1.5 bg-rose-50 text-rose-800 border-2 border-rose-100 px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-tight block w-max">
-                                  <ShieldAlert size={13} /> နေထိုင်ခွင့် မလျှောက်ထားသေးသူ
-                                </div>
-                              ) : (
-                                <div className="flex items-center gap-1.5 bg-blue-50 text-blue-900 border-2 border-blue-100 px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-tight block w-max">
-                                  <AlertTriangle size={13} /> CONFIRMED / STILL IN
-                                </div>
-                              )}
+                            <div className="col-span-2">
+                              <span className="text-[9px] font-black text-slate-400 block uppercase">Purpose of Visit</span>
+                              <span className="font-bold text-slate-700 flex items-center gap-1 mt-0.5">
+                                <Briefcase size={11} className="text-indigo-500 shrink-0" /> {matchedLog.purposeOfVisit || '-'}
+                              </span>
                             </div>
                           </div>
                         </div>
@@ -2836,8 +3056,8 @@ export const IndividualSearch = ({
                     <div className="bg-slate-50/50 p-4 sm:p-5 rounded-2xl border border-slate-100 text-xs space-y-3.5">
                       <div className="flex justify-between items-center border-b pb-2 mb-2">
                         <h5 className="font-black uppercase text-indigo-900 tracking-wider text-xs">Investigation Notes (စုံစမ်းစစ်ဆေးချက်)</h5>
-                        <span className="text-[9px] font-mono font-bold text-slate-500 bg-slate-200 px-2 py-0.5 rounded">
-                          {currentUser?.title ? `${currentUser.title} ${currentUser.name || ''}` : (currentUser?.name || 'Duty Officer')}
+                        <span className="text-[9px] font-mono font-bold text-slate-600 bg-slate-200 px-2 py-0.5 rounded">
+                          {printedOfficerName}
                         </span>
                       </div>
 
@@ -2901,31 +3121,58 @@ export const IndividualSearch = ({
                         {personLogs.length === 0 ? (
                           <div className="p-4 text-center text-slate-400 font-bold">No travel history logged</div>
                         ) : (
-                          <div className="overflow-x-auto text-[11px] max-h-48 overflow-y-auto">
+                          <div className="overflow-x-auto text-[11px] max-h-60 overflow-y-auto">
                             <table className="w-full text-left">
                               <thead className="bg-white/90 sticky top-0 border-b uppercase text-[8px] font-black text-slate-400">
                                 <tr>
                                   <th className="p-2 pl-4">Timestamp</th>
                                   <th className="p-2 text-center">Dir</th>
-                                  <th className="p-2">Visa Type</th>
-                                  <th className="p-2">Residence Stay Address</th>
-                                  <th className="p-2 font-mono">Carrier Vehicle</th>
+                                  <th className="p-2">DOB & Visa / Visa No.</th>
+                                  <th className="p-2">Residence Address & Purpose</th>
+                                  <th className="p-2 font-mono">Carrier Vehicle & Route</th>
+                                  <th className="p-2">Sponsor</th>
                                   <th className="p-2">Assigned Officer</th>
                                 </tr>
                               </thead>
                               <tbody className="divide-y divide-slate-50 bg-white text-slate-700 font-bold">
                                 {personLogs.map((log, idx) => (
-                                  <tr key={log.id ? `${log.id}-${idx}` : `log-${idx}`} className="hover:bg-slate-50/30 transition-colors">
-                                    <td className="p-2 pl-4 text-slate-900 font-semibold">{log.timestamp}</td>
+                                  <tr key={log.id ? `${log.id}-${idx}` : `log-${idx}`} className="hover:bg-slate-50/30 transition-colors align-top">
+                                    <td className="p-2 pl-4 text-slate-900 font-semibold font-mono text-[10px]">
+                                      <div>{log.timestamp}</div>
+                                      {log.logType && <div className="text-[8.5px] text-slate-400 uppercase">{log.logType}</div>}
+                                    </td>
                                     <td className="p-2 text-center">
                                       <span className={`px-1.5 py-0.5 rounded text-[8px] font-black ${
                                         log.mode === 'IN' ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' : 'bg-orange-50 text-orange-850 border border-orange-200'
                                       }`}>{log.mode}</span>
                                     </td>
-                                    <td className="p-2 uppercase text-[10px]">{log.visaType}</td>
-                                    <td className="p-2 font-semibold text-slate-600">{log.address || '-'}</td>
-                                    <td className="p-2 font-mono text-indigo-900">{log.vehicleInfo || '-'}</td>
-                                    <td className="p-2 text-[9px] text-slate-500">{log.officialTitle} {log.officialName}</td>
+                                    <td className="p-2 uppercase text-[10px]">
+                                      <div className="text-slate-900">{log.visaType || '-'}</div>
+                                      <div className="font-mono text-indigo-900 text-[9.5px]">No: {log.visaNumber || (log as any).visaNo || '-'}</div>
+                                      <div className="font-mono text-slate-500 text-[9px]">DOB: {formatDateDDMMYYYY(log.dob) || '-'}</div>
+                                      {(log.stayFrom || log.stayTo) && (
+                                        <div className="font-mono text-[9px] text-indigo-700">{log.stayFrom} ➔ {log.stayTo} ({log.totalDays || '-'}d)</div>
+                                      )}
+                                    </td>
+                                    <td className="p-2 font-semibold text-slate-700 max-w-[240px]">
+                                      <div>{log.address || '-'}</div>
+                                      {log.stayDescription && <div className="text-[9.5px] text-slate-400 italic">{log.stayDescription}</div>}
+                                      {log.purposeOfVisit && <div className="text-[9.5px] text-indigo-800">Purpose: {log.purposeOfVisit}</div>}
+                                    </td>
+                                    <td className="p-2 font-mono text-indigo-900 text-[10px]">
+                                      <div>{log.vehicleInfo || '-'}</div>
+                                      {(log.arrivedFrom || log.departedTo) && (
+                                        <div className="text-[9px] text-slate-500">{log.arrivedFrom || '-'} ➔ {log.departedTo || '-'}</div>
+                                      )}
+                                    </td>
+                                    <td className="p-2 text-[10px] text-slate-700">
+                                      <div>{log.broughtBy || '-'}</div>
+                                      {log.contactDetails && <div className="text-[9px] font-mono text-slate-400">{log.contactDetails}</div>}
+                                    </td>
+                                    <td className="p-2 text-[9.5px] text-slate-600">
+                                      <div>{`${log.officialTitle || ''} ${log.officialName || ''}`.trim() || '-'}</div>
+                                      {log.remarks && <div className="text-[8.5px] text-amber-800 italic mt-0.5 max-w-[160px] truncate" title={log.remarks}>{log.remarks}</div>}
+                                    </td>
                                   </tr>
                                 ))}
                               </tbody>
@@ -2934,47 +3181,6 @@ export const IndividualSearch = ({
                         )}
                       </div>
                     </div>
-
-                    {/* On site physical check records table */}
-                    {personCheckingHistory.length > 0 && (
-                      <div className="col-span-1 xl:col-span-3">
-                        <div className="border border-slate-100 rounded-2xl overflow-hidden bg-slate-50/10">
-                          <div className="bg-slate-50 p-3.5 border-b">
-                            <h6 className="text-[10px] font-black uppercase text-slate-600 tracking-wider">Physical Verification Records ({personCheckingHistory.length} Checks)</h6>
-                          </div>
-                          <div className="overflow-x-auto text-[11px] max-h-48 overflow-y-auto">
-                            <table className="w-full text-left">
-                              <thead className="bg-white/90 sticky top-0 border-b uppercase text-[8px] font-black text-slate-400">
-                                <tr>
-                                  <th className="p-2 pl-4">Check Date</th>
-                                  <th className="p-2">Status</th>
-                                  <th className="p-2">Residence Confirmed Address</th>
-                                  <th className="p-2">Description</th>
-                                  <th className="p-2">Verification Officer</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-slate-50 bg-white text-slate-700 font-bold">
-                                {personCheckingHistory.map((ch, idx) => (
-                                  <tr key={idx} className="hover:bg-slate-50/30 transition-colors">
-                                    <td className="p-2 pl-4 text-slate-900 font-semibold">{ch.checkDate}</td>
-                                    <td className="p-2">
-                                      <span className={`px-1.5 py-0.5 rounded text-[8px] font-black ${
-                                        normalizePermitStatus(ch.status) === 'နေထိုင်ခွင့်ကျထားသောသူ' 
-                                          ? 'bg-emerald-50 text-emerald-800 border border-emerald-200' 
-                                          : 'bg-rose-50 text-rose-800 border border-rose-200'
-                                      }`}>{normalizePermitStatus(ch.status) || 'နေထိုင်ခွင့်ကျထားသောသူ'}</span>
-                                    </td>
-                                    <td className="p-2 font-semibold text-slate-600">{ch.confirmedAddress || '-'}</td>
-                                    <td className="p-2 italic text-slate-500 font-semibold">{ch.confirmedStayDescription || '-'}</td>
-                                    <td className="p-2 text-[9px] text-slate-500">{ch.officerTitle} {ch.officerName}</td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        </div>
-                      </div>
-                    )}
 
                   </div>
 
@@ -3044,12 +3250,10 @@ export const IndividualSearch = ({
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="input-label">Date of Birth (DOB) / မွေးသက္ကရာဇ်</label>
-                  <input
-                    type="date"
+                  <DobNumpadInput
                     value={editDob}
-                    onChange={(e) => setEditDob(e.target.value)}
-                    className="input-field py-2.5 font-bold font-mono"
+                    onChange={setEditDob}
+                    label="Date of Birth (DOB) / မွေးသက္ကရာဇ်"
                   />
                 </div>
 
@@ -3077,12 +3281,34 @@ export const IndividualSearch = ({
                 </div>
 
                 <div className="col-span-2 space-y-1.5">
+                  <label className="input-label">Address Detail Description / နေထိုင်သည့် အကြောင်းအရာအသေးစိတ်</label>
+                  <input
+                    type="text"
+                    value={editStayDescription}
+                    onChange={(e) => setEditStayDescription(e.target.value)}
+                    className="input-field py-2.5 font-bold"
+                    placeholder="Room / House / Camp details..."
+                  />
+                </div>
+
+                <div className="space-y-1.5">
                   <label className="input-label">Visa Classification / ဗီဇာအမျိုးအစား</label>
                   <input
                     type="text"
                     value={editVisaType}
                     onChange={(e) => setEditVisaType(e.target.value.toUpperCase())}
                     className="input-field py-2.5 font-bold uppercase"
+                  />
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="input-label">Purpose of Visit / လာရောက်သည့်အကြောင်းရင်း</label>
+                  <input
+                    type="text"
+                    value={editPurposeOfVisit}
+                    onChange={(e) => setEditPurposeOfVisit(e.target.value)}
+                    className="input-field py-2.5 font-bold"
+                    placeholder="e.g. Business / Visit"
                   />
                 </div>
 
@@ -3186,9 +3412,9 @@ export const IndividualSearch = ({
                       : 'Group Investigation & Stay Verification Report'}
                   </h2>
                   <p className="text-[10px] font-bold text-indigo-950 font-mono pt-1">
-                    DOSSIER IDENTIFICATION NO: {activeDossierID}
+                    DOSSIER IDENTIFICATION NO: {activeDossierID} • PRINTED BY OFFICER: {printedOfficerName}
                   </p>
-                  <p className="text-[8px] font-mono font-bold text-slate-400 uppercase tracking-wide">
+                  <p className="text-[8px] font-mono font-bold text-slate-500 uppercase tracking-wide">
                     SYSTEM SECURITY REGISTER COPY • TIMESTAMP: {new Date().toLocaleString()}
                   </p>
                 </div>
@@ -3201,13 +3427,13 @@ export const IndividualSearch = ({
                       <thead>
                         <tr className="bg-slate-100 uppercase text-[8px] font-black">
                           <th className="p-1 border border-gray-400 text-center">#</th>
-                          <th className="p-1 border border-gray-400">Guest Name / Passport</th>
+                          <th className="p-1 border border-gray-400">Guest Name / Passport / DOB</th>
                           <th className="p-1 border border-gray-400 text-center">Stay Status</th>
                           <th className="p-1 border border-gray-400">Nationality</th>
                           <th className="p-1 border border-gray-400">Residence Stay Address</th>
-                          <th className="p-1 border border-gray-400">Visa & Validity</th>
+                          <th className="p-1 border border-gray-400">Visa, No. & Validity</th>
                           <th className="p-1 border border-gray-400">Local Sponsor</th>
-                          <th className="p-1 border border-gray-400 text-center">Remaining Days</th>
+                          <th className="p-1 border border-gray-400 text-center">Rem. Days</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -3221,6 +3447,7 @@ export const IndividualSearch = ({
                               <td className="p-1.5 border border-gray-400">
                                 <div className="font-extrabold font-mono uppercase text-indigo-900 leading-none">{pp}</div>
                                 <div className="font-bold text-gray-800 uppercase text-[8.5px] mt-0.5">{m.n || '-'}</div>
+                                <div className="text-[7.5px] font-mono text-gray-600 mt-0.5">DOB: {m.dob || '-'}</div>
                               </td>
                               <td className="p-1.5 border border-gray-400 text-center font-bold text-[8px]">
                                 {statusInfo.isStillIn ? (
@@ -3237,11 +3464,15 @@ export const IndividualSearch = ({
                                   </span>
                                 )}
                               </td>
-                              <td className="p-1.5 border border-gray-400 font-bold uppercase text-gray-700">{m.nat || '-'}</td>
-                              <td className="p-1.5 border border-gray-400 leading-tight max-w-[150px] truncate">{m.loc || '-'}</td>
-                              <td className="p-1.5 border border-gray-400 leading-none">
+                              <td className="p-1.5 border border-gray-400 font-bold uppercase text-gray-700">
+                                <div>{m.nat || '-'}</div>
+                                <div className="text-[7.5px] text-gray-500">{m.gender || '-'}</div>
+                              </td>
+                              <td className="p-1.5 border border-gray-400 leading-tight max-w-[150px]">{m.loc || '-'}</td>
+                              <td className="p-1.5 border border-gray-400 leading-tight">
                                 <div className="font-bold">{m.visa || '-'}</div>
-                                <div className="text-[7.5px] font-mono text-gray-500 mt-0.5">{m.start} to {m.end}</div>
+                                <div className="text-[7.5px] font-mono font-bold text-indigo-900">No: {m.visaNumber || '-'}</div>
+                                <div className="text-[7.5px] font-mono text-gray-500 mt-0.5">{m.start || '-'} to {m.end || '-'}</div>
                               </td>
                               <td className="p-1.5 border border-gray-400 uppercase font-black text-gray-800 leading-tight">
                                 <div>{m.agent || '-'}</div>
@@ -3268,7 +3499,7 @@ export const IndividualSearch = ({
                       .filter(r => r.passport.trim().toUpperCase() === pp.toUpperCase())
                       .sort((a, b) => parseTimestamp(b.timestamp) - parseTimestamp(a.timestamp));
 
-                    const personCheckingHistory: any[] = [];
+                    const remDays = getRemainingDaysNum(bio.end);
 
                     return (
                       <div key={pp ? `${pp}-${idx}` : `profile-${idx}`} className={`space-y-6 ${idx > 0 ? 'print-page-break pt-6 border-t border-dashed border-gray-300' : ''}`}>
@@ -3278,42 +3509,68 @@ export const IndividualSearch = ({
                           <strong className="text-xs uppercase tracking-tight text-indigo-950 font-black">
                             Dossier File #{idx + 1}: {bio.n} ({pp})
                           </strong>
-                          <span className="text-[8px] font-black text-slate-500 uppercase tracking-widest font-mono">Immigration Intel record</span>
+                          <span className="text-[8px] font-black text-slate-600 uppercase tracking-widest font-mono">
+                            DOB: {bio.dob || '-'} • VISA NO: {bio.visaNumber || '-'}
+                          </span>
                         </div>
 
                         {/* Demographical table list info */}
-                        <div className="grid grid-cols-2 gap-y-3.5 gap-x-6 text-[10.5px] leading-relaxed">
+                        <div className="grid grid-cols-2 gap-y-3 gap-x-6 text-[10.5px] leading-relaxed">
                           <div>
                             <strong className="text-slate-400 block text-[8px] uppercase font-black">Passport Number</strong>
                             <span className="font-black font-mono uppercase text-indigo-950 text-xs tracking-tight">{pp}</span>
+                            {bio.previousPassport && (
+                              <span className="block text-[9px] font-mono text-amber-800">Prev Passport: {bio.previousPassport}</span>
+                            )}
                           </div>
                           <div>
                             <strong className="text-slate-400 block text-[8px] uppercase font-black">Full Name</strong>
                             <span className="font-black uppercase text-slate-900 text-xs">{bio.n}</span>
                           </div>
                           <div>
-                            <strong className="text-slate-400 block text-[8px] uppercase font-black">Nationality</strong>
-                            <span className="font-extrabold uppercase text-slate-800">{bio.nat || '-'}</span>
+                            <strong className="text-slate-400 block text-[8px] uppercase font-black">Date of Birth (DOB)</strong>
+                            <span className="font-black font-mono text-slate-900">{bio.dob || '-'}</span>
                           </div>
                           <div>
-                            <strong className="text-slate-400 block text-[8px] uppercase font-black">Gender</strong>
-                            <span className="font-extrabold uppercase text-slate-800">{bio.gender === 'M' ? 'MALE' : bio.gender === 'F' ? 'FEMALE' : '-'}</span>
+                            <strong className="text-slate-400 block text-[8px] uppercase font-black">Nationality & Gender</strong>
+                            <span className="font-extrabold uppercase text-slate-800">
+                              {bio.nat || '-'} ({bio.gender === 'M' ? 'MALE' : bio.gender === 'F' ? 'FEMALE' : '-'})
+                            </span>
+                          </div>
+                          <div>
+                            <strong className="text-slate-400 block text-[8px] uppercase font-black">Visa Category & Visa Number</strong>
+                            <span className="font-extrabold text-slate-900">{bio.visa || '-'}</span>
+                            <span className="block font-mono font-bold text-indigo-900 text-[10px]">Visa No: {bio.visaNumber || '-'}</span>
+                          </div>
+                          <div>
+                            <strong className="text-slate-400 block text-[8px] uppercase font-black">Stay Schedule Duration</strong>
+                            <span className="font-black text-slate-900 font-mono">
+                              {bio.start || '-'} to {bio.end || '-'} ({bio.allowed || '-'} Days • {remDays} Days Left)
+                            </span>
                           </div>
                           <div>
                             <strong className="text-slate-400 block text-[8px] uppercase font-black">Local Agent (Broker)</strong>
-                    <span className="font-black uppercase text-indigo-900">{bio.agent || '-'}</span>
+                            <span className="font-black uppercase text-indigo-900">{bio.agent || '-'}</span>
                           </div>
                           <div>
                             <strong className="text-slate-400 block text-[8px] uppercase font-black">Contact Details</strong>
                             <span className="font-bold text-slate-700 font-mono">{bio.contact || '-'}</span>
                           </div>
                           <div>
-                            <strong className="text-slate-400 block text-[8px] uppercase font-black">Visa Category</strong>
-                            <span className="font-extrabold text-slate-800">{bio.visa || '-'}</span>
+                            <strong className="text-slate-400 block text-[8px] uppercase font-black">Purpose of Visit</strong>
+                            <span className="font-bold text-slate-800">{bio.purposeOfVisit || '-'}</span>
                           </div>
                           <div>
-                            <strong className="text-slate-400 block text-[8px] uppercase font-black">Stay Schedule Duration</strong>
-                            <span className="font-black text-slate-900 font-mono">{bio.start} to {bio.end} ({bio.allowed || '-'} Days)</span>
+                            <strong className="text-slate-400 block text-[8px] uppercase font-black">Carrier Vehicle & Route</strong>
+                            <span className="font-bold font-mono text-slate-800">
+                              {bio.vInfo || '-'} ({bio.arrivedFrom || '-'} ➔ {bio.departedTo || '-'})
+                            </span>
+                          </div>
+                          <div className="col-span-2">
+                            <strong className="text-slate-400 block text-[8px] uppercase font-black">Last Registered Officer</strong>
+                            <span className="font-bold text-slate-800">
+                              {`${bio.offTitle || ''} ${bio.offName || ''}`.trim() || '-'}
+                            </span>
                           </div>
                           <div className="col-span-2">
                             <strong className="text-slate-400 block text-[8px] uppercase font-black">Registered Destination Address</strong>
@@ -3327,7 +3584,7 @@ export const IndividualSearch = ({
                           {/* Custom Investigation remarks */}
                           <div className="col-span-2 bg-amber-50/50 p-3 rounded-xl border border-amber-250">
                             <strong className="text-amber-800 block text-[8px] uppercase font-black tracking-wide mb-0.5">Dossier Remark Details</strong>
-                            <p className="font-black text-amber-950 font-sans text-[11px] leading-tight">
+                            <p className="font-black text-amber-950 font-sans text-[11px] leading-tight whitespace-pre-line">
                               {currentRemarks[pp] || bio.remarks || 'No special remarks registered.'}
                             </p>
                           </div>
@@ -3342,8 +3599,8 @@ export const IndividualSearch = ({
                                 <th className="p-1 border border-gray-400 text-center">#</th>
                                 <th className="p-1 border border-gray-400">Timestamp</th>
                                 <th className="p-1 border border-gray-400 text-center">Dir</th>
-                                <th className="p-1 border border-gray-400">Visa & Stay Duration</th>
-                                <th className="p-1 border border-gray-400">Stay Address / Location</th>
+                                <th className="p-1 border border-gray-400">Visa, Visa No. & Stay Duration</th>
+                                <th className="p-1 border border-gray-400">Stay Address & Vehicle/Route</th>
                                 <th className="p-1 border border-gray-400">Registered Officer</th>
                               </tr>
                             </thead>
@@ -3358,11 +3615,16 @@ export const IndividualSearch = ({
                                     </span>
                                   </td>
                                   <td className="p-1 border border-gray-400 leading-tight">
-                                    <div className="font-bold">{log.visaType}</div>
-                                    {log.stayFrom && <div className="text-[7.5px] text-gray-500 font-mono mt-0.5">{log.stayFrom} to {log.stayTo} ({log.totalDays} Days)</div>}
+                                    <div className="font-bold">{log.visaType || '-'} ({log.visaNumber || (log as any).visaNo || '-'})</div>
+                                    {log.stayFrom && <div className="text-[7.5px] text-gray-500 font-mono mt-0.5">{log.stayFrom} to {log.stayTo} ({log.totalDays || '-'} Days)</div>}
                                   </td>
                                   <td className="p-1 border border-gray-400 leading-tight">
                                     <div className="font-bold text-gray-800">{log.address || '-'}</div>
+                                    {(log.vehicleInfo || log.arrivedFrom || log.departedTo) && (
+                                      <div className="text-[7.5px] font-mono text-gray-500 mt-0.5">
+                                        {log.vehicleInfo || '-'} ({log.arrivedFrom || '-'} ➔ {log.departedTo || '-'})
+                                      </div>
+                                    )}
                                   </td>
                                   <td className="p-1 border border-gray-400 text-gray-500 font-bold leading-none text-[8px]">
                                     <div>{log.officialTitle || ''}</div>
@@ -3374,46 +3636,6 @@ export const IndividualSearch = ({
                           </table>
                         </div>
 
-                        {/* Physical checking verification history logs */}
-                        {personCheckingHistory.length > 0 && (
-                          <div className="space-y-4">
-                            <h4 className="text-[8px] font-black uppercase text-slate-500 tracking-wider border-b pb-0.5">Physical Verification annals</h4>
-                            <table className="w-full text-left text-[8.5px] border border-gray-400 border-collapse table-auto">
-                              <thead>
-                                <tr className="bg-slate-150 uppercase text-[7.5px] font-black">
-                                  <th className="p-1 border border-gray-400 text-center">#</th>
-                                  <th className="p-1 border border-gray-400">Check Date</th>
-                                  <th className="p-1 border border-gray-400">Verified Status</th>
-                                  <th className="p-1 border border-gray-400">Residence Confirmed Address</th>
-                                  <th className="p-1 border border-gray-400">Stay Description Detail</th>
-                                  <th className="p-1 border border-gray-400">Verifier Stamp</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {personCheckingHistory.map((ch, idx) => (
-                                  <tr key={idx} className="border-b border-gray-300">
-                                    <td className="p-1 border border-gray-400 text-center font-bold">{idx + 1}</td>
-                                    <td className="p-1 border border-gray-400 font-mono text-[8px]">{ch.checkDate}</td>
-                                    <td className="p-1 border border-gray-400">
-                                      <span className={`px-1 py-0.5 rounded text-[7.5px] font-black ${
-                                        normalizePermitStatus(ch.status) === 'နေထိုင်ခွင့်ကျထားသောသူ' 
-                                          ? 'bg-emerald-50 text-emerald-800' 
-                                          : 'bg-rose-50 text-rose-800'
-                                      }`}>{normalizePermitStatus(ch.status) || 'နေထိုင်ခွင့်ကျထားသောသူ'}</span>
-                                    </td>
-                                    <td className="p-1 border border-gray-400 font-bold text-gray-800">{ch.confirmedAddress || '-'}</td>
-                                    <td className="p-1 border border-gray-400 text-gray-500 font-semibold italic">{ch.confirmedStayDescription || '-'}</td>
-                                    <td className="p-1 border border-gray-400 font-mono text-[7.5px] text-gray-500 leading-none">
-                                      <div>{ch.officerTitle || 'Officer'}</div>
-                                      <div className="text-gray-800 font-bold mt-0.5">{ch.officerName || '-'}</div>
-                                    </td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-                        )}
-
                       </div>
                     );
                   })}
@@ -3422,9 +3644,10 @@ export const IndividualSearch = ({
                 {/* 4. Print Signatures and Confirmation Boxes */}
                 <div className="grid grid-cols-3 gap-8 px-4 mt-20 no-print-inside">
                   <div className="text-center space-y-12">
-                    <p className="text-[10px] font-black uppercase text-slate-500">Prepared By</p>
-                    <div className="border-t border-slate-400 pt-2 text-[10px] font-bold text-slate-800">
-                      Investigation Analyst Officer
+                    <p className="text-[10px] font-black uppercase text-slate-500">Prepared & Printed By</p>
+                    <div className="border-t border-slate-400 pt-2 text-[10px] font-black text-slate-900">
+                      {printedOfficerName}
+                      <span className="block text-[8.5px] font-bold text-slate-500 mt-0.5">{printedOfficerRole}</span>
                     </div>
                     <p className="text-[8px] text-slate-400">Signature: _______________________</p>
                   </div>
@@ -3451,7 +3674,7 @@ export const IndividualSearch = ({
 
                 {/* Document Footer */}
                 <div className="mt-16 pt-6 border-t border-dashed border-gray-300 text-center text-[9px] text-gray-400 leading-normal">
-                  <p>Myeik Immigration Enforcement Unit • Intelligence Group Investigation dossier</p>
+                  <p>Myeik Immigration Enforcement Unit • Intelligence Group Investigation dossier • Printed Officer: {printedOfficerName}</p>
                   <p>CONFIDENTIAL • DEPT OF REGISTRATION RECORD • STRICTLY SECRET</p>
                 </div>
 
@@ -3463,7 +3686,6 @@ export const IndividualSearch = ({
 
       {/* 6. Standard Hidden Print Layout (Used for direct printing) */}
       <div id="temp-print-content-source" className="hidden print:block bg-white p-8 text-black min-h-screen w-full text-xs font-sans print-content leading-relaxed">
-        {/* Render same printable space inside hidden print container */}
         <div className="text-center space-y-1.5 mb-8 border-b-2 border-black pb-5">
           <h1 className="text-md font-black uppercase text-slate-900 tracking-tight leading-none">
             Second Division, Department of Immigration (Myeik)
@@ -3474,9 +3696,9 @@ export const IndividualSearch = ({
               : 'Group Investigation & Stay Verification Report'}
           </h2>
           <p className="text-[10px] font-bold text-indigo-950 font-mono pt-1">
-            DOSSIER IDENTIFICATION NO: {activeDossierID}
+            DOSSIER IDENTIFICATION NO: {activeDossierID} • PRINTED BY OFFICER: {printedOfficerName}
           </p>
-          <p className="text-[8px] font-mono font-bold text-slate-400 uppercase tracking-wide">
+          <p className="text-[8px] font-mono font-bold text-slate-500 uppercase tracking-wide">
             SYSTEM SECURITY REGISTER COPY • TIMESTAMP: {new Date().toLocaleString()}
           </p>
         </div>
@@ -3488,30 +3710,40 @@ export const IndividualSearch = ({
               <thead>
                 <tr className="bg-slate-100 uppercase text-[8px] font-black">
                   <th className="p-1 border border-gray-400 text-center">#</th>
-                  <th className="p-1 border border-gray-400">Guest Name / Passport</th>
+                  <th className="p-1 border border-gray-400">Guest Name / Passport / DOB</th>
+                  <th className="p-1 border border-gray-400 text-center">Stay Status</th>
                   <th className="p-1 border border-gray-400">Nationality</th>
                   <th className="p-1 border border-gray-400">Residence Stay Address</th>
-                  <th className="p-1 border border-gray-400">Visa & Validity</th>
+                  <th className="p-1 border border-gray-400">Visa, No. & Validity</th>
                   <th className="p-1 border border-gray-400">Local Sponsor</th>
-                  <th className="p-1 border border-gray-400 text-center">Remaining Days</th>
+                  <th className="p-1 border border-gray-400 text-center">Rem. Days</th>
                 </tr>
               </thead>
               <tbody>
                 {selectedPassports.map((pp, idx) => {
                   const m = computedMovementMap[pp] || {};
                   const rem = getRemainingDaysNum(m.end);
+                  const statusInfo = getGuestStayStatus(pp, computedMovementMap);
                   return (
                     <tr key={pp ? `${pp}-${idx}` : `pp-${idx}`} className="align-top border-b border-gray-300">
                       <td className="p-1.5 border border-gray-400 text-center font-bold">{idx + 1}</td>
                       <td className="p-1.5 border border-gray-400">
                         <div className="font-extrabold font-mono uppercase text-indigo-900 leading-none">{pp}</div>
                         <div className="font-bold text-gray-800 uppercase text-[8.5px] mt-0.5">{m.n || '-'}</div>
+                        <div className="text-[7.5px] font-mono text-gray-600 mt-0.5">DOB: {m.dob || '-'}</div>
                       </td>
-                      <td className="p-1.5 border border-gray-400 font-bold uppercase text-gray-700">{m.nat || '-'}</td>
-                      <td className="p-1.5 border border-gray-400 leading-tight max-w-[150px] truncate">{m.loc || '-'}</td>
-                      <td className="p-1.5 border border-gray-400 leading-none">
+                      <td className="p-1.5 border border-gray-400 text-center font-bold text-[8px]">
+                        {statusInfo.isStillIn ? 'STILL IN' : statusInfo.isDeparted ? 'DEPARTED' : 'REGISTERED'}
+                      </td>
+                      <td className="p-1.5 border border-gray-400 font-bold uppercase text-gray-700">
+                        <div>{m.nat || '-'}</div>
+                        <div className="text-[7.5px] text-gray-500">{m.gender || '-'}</div>
+                      </td>
+                      <td className="p-1.5 border border-gray-400 leading-tight max-w-[150px]">{m.loc || '-'}</td>
+                      <td className="p-1.5 border border-gray-400 leading-tight">
                         <div className="font-bold">{m.visa || '-'}</div>
-                        <div className="text-[7.5px] font-mono text-gray-500 mt-0.5">{m.start} to {m.end}</div>
+                        <div className="text-[7.5px] font-mono font-bold text-indigo-900">No: {m.visaNumber || '-'}</div>
+                        <div className="text-[7.5px] font-mono text-gray-500 mt-0.5">{m.start || '-'} to {m.end || '-'}</div>
                       </td>
                       <td className="p-1.5 border border-gray-400 uppercase font-black text-gray-800 leading-tight">
                         <div>{m.agent || '-'}</div>
@@ -3537,7 +3769,7 @@ export const IndividualSearch = ({
               .filter(r => r.passport.trim().toUpperCase() === pp.toUpperCase())
               .sort((a, b) => parseTimestamp(b.timestamp) - parseTimestamp(a.timestamp));
 
-            const personCheckingHistory: any[] = [];
+            const remDays = getRemainingDaysNum(bio.end);
 
             return (
               <div key={pp ? `${pp}-${idx}` : `profile-${idx}`} className={`space-y-6 ${idx > 0 ? 'print-page-break pt-6 border-t border-dashed border-gray-300' : ''}`}>
@@ -3545,25 +3777,43 @@ export const IndividualSearch = ({
                   <strong className="text-xs uppercase tracking-tight text-indigo-950 font-black">
                     Dossier File #{idx + 1}: {bio.n} ({pp})
                   </strong>
-                  <span className="text-[8px] font-black text-slate-500 uppercase tracking-widest font-mono">Immigration Intel record</span>
+                  <span className="text-[8px] font-black text-slate-600 uppercase tracking-widest font-mono">
+                    DOB: {bio.dob || '-'} • VISA NO: {bio.visaNumber || '-'}
+                  </span>
                 </div>
 
-                <div className="grid grid-cols-2 gap-y-3.5 gap-x-6 text-[10.5px] leading-relaxed">
+                <div className="grid grid-cols-2 gap-y-3 gap-x-6 text-[10.5px] leading-relaxed">
                   <div>
                     <strong className="text-slate-400 block text-[8px] uppercase font-black">Passport Number</strong>
                     <span className="font-black font-mono uppercase text-indigo-950 text-xs tracking-tight">{pp}</span>
+                    {bio.previousPassport && (
+                      <span className="block text-[9px] font-mono text-amber-800">Prev Passport: {bio.previousPassport}</span>
+                    )}
                   </div>
                   <div>
                     <strong className="text-slate-400 block text-[8px] uppercase font-black">Full Name</strong>
                     <span className="font-black uppercase text-slate-900 text-xs">{bio.n}</span>
                   </div>
                   <div>
-                    <strong className="text-slate-400 block text-[8px] uppercase font-black">Nationality</strong>
-                    <span className="font-extrabold uppercase text-slate-800">{bio.nat || '-'}</span>
+                    <strong className="text-slate-400 block text-[8px] uppercase font-black">Date of Birth (DOB)</strong>
+                    <span className="font-black font-mono text-slate-900">{bio.dob || '-'}</span>
                   </div>
                   <div>
-                    <strong className="text-slate-400 block text-[8px] uppercase font-black">Gender</strong>
-                    <span className="font-extrabold uppercase text-slate-800">{bio.gender === 'M' ? 'MALE' : bio.gender === 'F' ? 'FEMALE' : '-'}</span>
+                    <strong className="text-slate-400 block text-[8px] uppercase font-black">Nationality & Gender</strong>
+                    <span className="font-extrabold uppercase text-slate-800">
+                      {bio.nat || '-'} ({bio.gender === 'M' ? 'MALE' : bio.gender === 'F' ? 'FEMALE' : '-'})
+                    </span>
+                  </div>
+                  <div>
+                    <strong className="text-slate-400 block text-[8px] uppercase font-black">Visa Category & Visa Number</strong>
+                    <span className="font-extrabold text-slate-900">{bio.visa || '-'}</span>
+                    <span className="block font-mono font-bold text-indigo-900 text-[10px]">Visa No: {bio.visaNumber || '-'}</span>
+                  </div>
+                  <div>
+                    <strong className="text-slate-400 block text-[8px] uppercase font-black">Stay Schedule Duration</strong>
+                    <span className="font-black text-slate-900 font-mono">
+                      {bio.start || '-'} to {bio.end || '-'} ({bio.allowed || '-'} Days • {remDays} Days Left)
+                    </span>
                   </div>
                   <div>
                     <strong className="text-slate-400 block text-[8px] uppercase font-black">Local Agent (Broker)</strong>
@@ -3574,12 +3824,20 @@ export const IndividualSearch = ({
                     <span className="font-bold text-slate-700 font-mono">{bio.contact || '-'}</span>
                   </div>
                   <div>
-                    <strong className="text-slate-400 block text-[8px] uppercase font-black">Visa Category</strong>
-                    <span className="font-extrabold text-slate-800">{bio.visa || '-'}</span>
+                    <strong className="text-slate-400 block text-[8px] uppercase font-black">Purpose of Visit</strong>
+                    <span className="font-bold text-slate-800">{bio.purposeOfVisit || '-'}</span>
                   </div>
                   <div>
-                    <strong className="text-slate-400 block text-[8px] uppercase font-black">Stay Schedule Duration</strong>
-                    <span className="font-black text-slate-900 font-mono">{bio.start} to {bio.end} ({bio.allowed || '-'} Days)</span>
+                    <strong className="text-slate-400 block text-[8px] uppercase font-black">Carrier Vehicle & Route</strong>
+                    <span className="font-bold font-mono text-slate-800">
+                      {bio.vInfo || '-'} ({bio.arrivedFrom || '-'} ➔ {bio.departedTo || '-'})
+                    </span>
+                  </div>
+                  <div className="col-span-2">
+                    <strong className="text-slate-400 block text-[8px] uppercase font-black">Last Registered Officer</strong>
+                    <span className="font-bold text-slate-800">
+                      {`${bio.offTitle || ''} ${bio.offName || ''}`.trim() || '-'}
+                    </span>
                   </div>
                   <div className="col-span-2">
                     <strong className="text-slate-400 block text-[8px] uppercase font-black">Registered Destination Address</strong>
@@ -3592,7 +3850,7 @@ export const IndividualSearch = ({
 
                   <div className="col-span-2 bg-amber-50/50 p-3 rounded-xl border border-amber-250">
                     <strong className="text-amber-800 block text-[8px] uppercase font-black tracking-wide mb-0.5">Dossier Remark Details</strong>
-                    <p className="font-black text-amber-950 font-sans text-[11px] leading-tight">
+                    <p className="font-black text-amber-950 font-sans text-[11px] leading-tight whitespace-pre-line">
                       {currentRemarks[pp] || bio.remarks || 'No special remarks registered.'}
                     </p>
                   </div>
@@ -3606,8 +3864,8 @@ export const IndividualSearch = ({
                         <th className="p-1 border border-gray-400 text-center">#</th>
                         <th className="p-1 border border-gray-400">Timestamp</th>
                         <th className="p-1 border border-gray-400 text-center">Dir</th>
-                        <th className="p-1 border border-gray-400">Visa & Stay Duration</th>
-                        <th className="p-1 border border-gray-400">Stay Address / Location</th>
+                        <th className="p-1 border border-gray-400">Visa, Visa No. & Stay Duration</th>
+                        <th className="p-1 border border-gray-400">Stay Address & Vehicle/Route</th>
                         <th className="p-1 border border-gray-400">Registered Officer</th>
                       </tr>
                     </thead>
@@ -3622,11 +3880,16 @@ export const IndividualSearch = ({
                             </span>
                           </td>
                           <td className="p-1 border border-gray-400 leading-tight">
-                            <div className="font-bold">{log.visaType}</div>
-                            {log.stayFrom && <div className="text-[7.5px] text-gray-500 font-mono mt-0.5">{log.stayFrom} to {log.stayTo} ({log.totalDays} Days)</div>}
+                            <div className="font-bold">{log.visaType || '-'} ({log.visaNumber || (log as any).visaNo || '-'})</div>
+                            {log.stayFrom && <div className="text-[7.5px] text-gray-500 font-mono mt-0.5">{log.stayFrom} to {log.stayTo} ({log.totalDays || '-'} Days)</div>}
                           </td>
                           <td className="p-1 border border-gray-400 leading-tight">
                             <div className="font-bold text-gray-800">{log.address || '-'}</div>
+                            {(log.vehicleInfo || log.arrivedFrom || log.departedTo) && (
+                              <div className="text-[7.5px] font-mono text-gray-500 mt-0.5">
+                                {log.vehicleInfo || '-'} ({log.arrivedFrom || '-'} ➔ {log.departedTo || '-'})
+                              </div>
+                            )}
                           </td>
                           <td className="p-1 border border-gray-400 text-gray-500 font-bold leading-none text-[8px]">
                             <div>{log.officialTitle || ''}</div>
@@ -3638,44 +3901,6 @@ export const IndividualSearch = ({
                   </table>
                 </div>
 
-                {personCheckingHistory.length > 0 && (
-                  <div className="space-y-4">
-                    <h4 className="text-[8px] font-black uppercase text-slate-500 tracking-wider border-b pb-0.5">Physical Verification annals</h4>
-                    <table className="w-full text-left text-[8.5px] border border-gray-400 border-collapse table-auto">
-                      <thead>
-                        <tr className="bg-slate-150 uppercase text-[7.5px] font-black">
-                          <th className="p-1 border border-gray-400 text-center">#</th>
-                          <th className="p-1 border border-gray-400">Check Date</th>
-                          <th className="p-1 border border-gray-400">Verified Status</th>
-                          <th className="p-1 border border-gray-400">Residence Confirmed Address</th>
-                          <th className="p-1 border border-gray-400">Stay Description Detail</th>
-                          <th className="p-1 border border-gray-400">Verifier Stamp</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {personCheckingHistory.map((ch, idx) => (
-                          <tr key={idx} className="border-b border-gray-300">
-                            <td className="p-1 border border-gray-400 text-center font-bold">{idx + 1}</td>
-                            <td className="p-1 border border-gray-400 font-mono text-[8px]">{ch.checkDate}</td>
-                            <td className="p-1 border border-gray-400">
-                              <span className={`px-1 py-0.5 rounded text-[7.5px] font-black ${
-                                normalizePermitStatus(ch.status) === 'နေထိုင်ခွင့်ကျထားသောသူ' 
-                                  ? 'bg-emerald-50 text-emerald-800' 
-                                  : 'bg-rose-50 text-rose-800'
-                              }`}>{normalizePermitStatus(ch.status) || 'နေထိုင်ခွင့်ကျထားသောသူ'}</span>
-                            </td>
-                            <td className="p-1 border border-gray-400 font-bold text-gray-800">{ch.confirmedAddress || '-'}</td>
-                            <td className="p-1 border border-gray-400 text-gray-500 font-semibold italic">{ch.confirmedStayDescription || '-'}</td>
-                            <td className="p-1 border border-gray-400 font-mono text-[7.5px] text-gray-500 leading-none">
-                              <div>{ch.officerTitle || 'Officer'}</div>
-                              <div className="text-gray-800 font-bold mt-0.5">{ch.officerName || '-'}</div>
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
               </div>
             );
           })}
@@ -3683,9 +3908,10 @@ export const IndividualSearch = ({
 
         <div className="grid grid-cols-3 gap-8 px-4 mt-20 no-print-inside">
           <div className="text-center space-y-12">
-            <p className="text-[10px] font-black uppercase text-slate-500">Prepared By</p>
-            <div className="border-t border-slate-400 pt-2 text-[10px] font-bold text-slate-800">
-              Immigration Investigator
+            <p className="text-[10px] font-black uppercase text-slate-500">Prepared & Printed By</p>
+            <div className="border-t border-slate-400 pt-2 text-[10px] font-black text-slate-900">
+              {printedOfficerName}
+              <span className="block text-[8.5px] font-bold text-slate-500 mt-0.5">{printedOfficerRole}</span>
             </div>
             <p className="text-[8px] text-slate-400">Signature: _______________________</p>
           </div>
@@ -3693,7 +3919,7 @@ export const IndividualSearch = ({
           <div className="text-center space-y-12">
             <p className="text-[10px] font-black uppercase text-slate-500">Verified By</p>
             <div className="border-t border-slate-400 pt-2 text-[10px] font-bold text-slate-800">
-              Duty Commander
+              Duty Supervisor / Commander
             </div>
             <p className="text-[8px] text-slate-400">Signature: _______________________</p>
           </div>
@@ -3711,7 +3937,7 @@ export const IndividualSearch = ({
         </div>
 
         <div className="mt-16 pt-6 border-t border-dashed border-gray-300 text-center text-[9px] text-gray-400 leading-normal">
-          <p>Myeik Immigration Enforcement Unit • Intelligence Group Investigation dossier</p>
+          <p>Myeik Immigration Enforcement Unit • Intelligence Group Investigation dossier • Printed Officer: {printedOfficerName}</p>
           <p>CONFIDENTIAL • DEPT OF REGISTRATION RECORD • STRICTLY SECRET</p>
         </div>
       </div>
@@ -3741,9 +3967,9 @@ export const IndividualSearch = ({
                   Group Stay Verification & Intelligence Report
                 </h2>
                 <p className="text-[10px] font-bold text-indigo-950 font-mono mt-1">
-                  DOSSIER IDENTIFICATION NO: {activeDossierID}
+                  DOSSIER IDENTIFICATION NO: {activeDossierID} • PRINTED BY OFFICER: {printedOfficerName}
                 </p>
-                <p className="text-[7px] font-mono font-bold text-slate-400 uppercase tracking-wide pt-1">
+                <p className="text-[7px] font-mono font-bold text-slate-500 uppercase tracking-wide pt-1">
                   OFFICIAL INTEL COPY • PRINTED DATE: {new Date().toLocaleString()}
                 </p>
               </div>
@@ -3755,10 +3981,11 @@ export const IndividualSearch = ({
                   <thead>
                     <tr className="bg-slate-100 uppercase text-[8px] font-black">
                       <th className="p-1 border border-gray-400 text-center">#</th>
-                      <th className="p-1 border border-gray-400">Guest Name / Passport</th>
+                      <th className="p-1 border border-gray-400">Guest Name / Passport / DOB</th>
+                      <th className="p-1 border border-gray-400 text-center">Status</th>
                       <th className="p-1 border border-gray-400">Nationality</th>
                       <th className="p-1 border border-gray-400">Residence Stay Address</th>
-                      <th className="p-1 border border-gray-400">Visa & Validity</th>
+                      <th className="p-1 border border-gray-400">Visa, No. & Validity</th>
                       <th className="p-1 border border-gray-400">Local Sponsor</th>
                       <th className="p-1 border border-gray-400 text-center">Rem. Days</th>
                     </tr>
@@ -3767,18 +3994,24 @@ export const IndividualSearch = ({
                     {selectedPassports.map((pp, idx) => {
                       const m = computedMovementMap[pp] || {};
                       const rem = getRemainingDaysNum(m.end);
+                      const statusInfo = getGuestStayStatus(pp, computedMovementMap);
                       return (
                         <tr key={pp ? `${pp}-${idx}` : `pp-${idx}`} className="align-top border-b border-gray-300">
                           <td className="p-1 border border-gray-400 text-center font-bold">{idx + 1}</td>
                           <td className="p-1 border border-gray-400">
                             <div className="font-extrabold font-mono uppercase text-indigo-900 leading-none">{pp}</div>
                             <div className="font-bold text-gray-800 uppercase text-[8px] mt-0.5">{m.n || '-'}</div>
+                            <div className="text-[7px] font-mono text-gray-600 mt-0.5">DOB: {m.dob || '-'}</div>
                           </td>
-                          <td className="p-1 border border-gray-400 font-bold uppercase text-gray-700">{m.nat || '-'}</td>
-                          <td className="p-1 border border-gray-400 leading-tight max-w-[140px] truncate">{m.loc || '-'}</td>
-                          <td className="p-1 border border-gray-400 leading-none">
+                          <td className="p-1 border border-gray-400 text-center font-black text-[7.5px]">
+                            {statusInfo.isStillIn ? 'STILL IN' : statusInfo.isDeparted ? 'DEPARTED' : 'REGISTERED'}
+                          </td>
+                          <td className="p-1 border border-gray-400 font-bold uppercase text-gray-700">{m.nat || '-'} ({m.gender || '-'})</td>
+                          <td className="p-1 border border-gray-400 leading-tight max-w-[140px]">{m.loc || '-'}</td>
+                          <td className="p-1 border border-gray-400 leading-tight">
                             <div className="font-bold">{m.visa || '-'}</div>
-                            <div className="text-[7px] font-mono text-gray-500 mt-0.5">{m.start} to {m.end}</div>
+                            <div className="text-[7px] font-mono font-bold text-indigo-900">No: {m.visaNumber || '-'}</div>
+                            <div className="text-[7px] font-mono text-gray-500 mt-0.5">{m.start || '-'} to {m.end || '-'}</div>
                           </td>
                           <td className="p-1 border border-gray-400 uppercase font-black text-gray-850 leading-tight">
                             <div>{m.agent || '-'}</div>
@@ -3798,9 +4031,10 @@ export const IndividualSearch = ({
               {/* Signatures block at bottom of summary page */}
               <div className="grid grid-cols-3 gap-6 px-2 mt-8">
                 <div className="text-center space-y-10">
-                  <p className="text-[9px] font-black uppercase text-slate-500">Prepared By</p>
-                  <div className="border-t border-slate-400 pt-1 text-[9px] font-bold text-slate-800">
-                    Investigation Analyst Officer
+                  <p className="text-[9px] font-black uppercase text-slate-500">Prepared & Printed By</p>
+                  <div className="border-t border-slate-400 pt-1 text-[9px] font-black text-slate-900">
+                    {printedOfficerName}
+                    <span className="block text-[7.5px] font-bold text-slate-500">{printedOfficerRole}</span>
                   </div>
                   <p className="text-[7px] text-slate-400">Signature: _________________</p>
                 </div>
@@ -3826,7 +4060,7 @@ export const IndividualSearch = ({
 
               {/* Page Footer */}
               <div className="mt-8 pt-4 border-t border-dashed border-gray-300 text-center text-[8px] text-gray-400">
-                Myeik Immigration Enforcement Unit • Intelligence Group Investigation dossier • Page 1
+                Myeik Immigration Enforcement Unit • Intelligence Group Investigation dossier • Printed Officer: {printedOfficerName} • Page 1
               </div>
             </div>
           </div>
@@ -3841,8 +4075,7 @@ export const IndividualSearch = ({
             .filter(r => r.passport.trim().toUpperCase() === pp.toUpperCase())
             .sort((a, b) => parseTimestamp(b.timestamp) - parseTimestamp(a.timestamp));
 
-          const personCheckingHistory: any[] = [];
-
+          const remDays = getRemainingDaysNum(bio.end);
           const pageNum = selectedPassports.length > 1 ? idx + 2 : idx + 1;
 
           return (
@@ -3857,7 +4090,7 @@ export const IndividualSearch = ({
                     Individual Investigation Profile Dossier
                   </h2>
                   <p className="text-[9.5px] font-bold text-indigo-950 font-mono mt-1">
-                    DOSSIER IDENTIFICATION NO: {activeDossierID}
+                    DOSSIER ID: {activeDossierID} • PRINTED BY OFFICER: {printedOfficerName}
                   </p>
                 </div>
 
@@ -3866,7 +4099,9 @@ export const IndividualSearch = ({
                   <strong className="text-[10px] uppercase tracking-tight text-indigo-950 font-black">
                     Dossier Record #{idx + 1}: {bio.n} ({pp})
                   </strong>
-                  <span className="text-[7px] font-black text-slate-500 uppercase tracking-widest font-mono">CONFIDENTIAL RECORD</span>
+                  <span className="text-[7px] font-black text-slate-600 uppercase tracking-widest font-mono">
+                    DOB: {bio.dob || '-'} • VISA NO: {bio.visaNumber || '-'}
+                  </span>
                 </div>
 
                 {/* Demographics details */}
@@ -3874,18 +4109,38 @@ export const IndividualSearch = ({
                   <div>
                     <strong className="text-slate-400 block text-[7.5px] uppercase font-black">Passport Number</strong>
                     <span className="font-black font-mono uppercase text-indigo-950">{pp}</span>
+                    {bio.previousPassport && <span className="block text-[7.5px] font-mono text-amber-800">Prev: {bio.previousPassport}</span>}
                   </div>
                   <div>
                     <strong className="text-slate-400 block text-[7.5px] uppercase font-black">Full Name</strong>
                     <span className="font-black uppercase text-slate-900">{bio.n}</span>
                   </div>
                   <div>
+                    <strong className="text-slate-400 block text-[7.5px] uppercase font-black">Date of Birth (DOB)</strong>
+                    <span className="font-black font-mono text-slate-900">{bio.dob || '-'}</span>
+                  </div>
+                  <div>
                     <strong className="text-slate-400 block text-[7.5px] uppercase font-black">Nationality / Gender</strong>
                     <span className="font-extrabold uppercase text-slate-800">{bio.nat || '-'} ({bio.gender === 'M' ? 'MALE' : bio.gender === 'F' ? 'FEMALE' : '-'})</span>
                   </div>
                   <div>
-                    <strong className="text-slate-400 block text-[7.5px] uppercase font-black">Visa Category & Period</strong>
-                    <span className="font-black text-slate-900 font-mono">{bio.visa || '-'} ({bio.start} to {bio.end})</span>
+                    <strong className="text-slate-400 block text-[7.5px] uppercase font-black">Visa Category & Visa Number</strong>
+                    <span className="font-black text-slate-900">{bio.visa || '-'}</span>
+                    <span className="block font-mono font-bold text-indigo-900 text-[8.5px]">Visa No: {bio.visaNumber || '-'}</span>
+                  </div>
+                  <div>
+                    <strong className="text-slate-400 block text-[7.5px] uppercase font-black">Stay Validity Window</strong>
+                    <span className="font-black text-slate-900 font-mono">
+                      {bio.start || '-'} to {bio.end || '-'} ({bio.allowed || '-'}d • {remDays}d left)
+                    </span>
+                  </div>
+                  <div>
+                    <strong className="text-slate-400 block text-[7.5px] uppercase font-black">Purpose of Visit</strong>
+                    <span className="font-bold text-slate-800">{bio.purposeOfVisit || '-'}</span>
+                  </div>
+                  <div>
+                    <strong className="text-slate-400 block text-[7.5px] uppercase font-black">Transport Vehicle & Route</strong>
+                    <span className="font-bold font-mono text-slate-800">{bio.vInfo || '-'} ({bio.arrivedFrom || '-'} ➔ {bio.departedTo || '-'})</span>
                   </div>
                   <div className="col-span-2">
                     <strong className="text-slate-400 block text-[7.5px] uppercase font-black">Registered Destination Address</strong>
@@ -3903,11 +4158,15 @@ export const IndividualSearch = ({
                     <strong className="text-slate-400 block text-[7.5px] uppercase font-black">Sponsor Contact</strong>
                     <span className="font-bold text-slate-700 font-mono">{bio.contact || '-'}</span>
                   </div>
+                  <div className="col-span-2">
+                    <strong className="text-slate-400 block text-[7.5px] uppercase font-black">Last Registered Officer</strong>
+                    <span className="font-bold text-slate-800">{`${bio.offTitle || ''} ${bio.offName || ''}`.trim() || '-'}</span>
+                  </div>
 
                   {/* Remarks */}
                   <div className="col-span-2 bg-amber-50/50 p-2 rounded border border-amber-200 mt-1">
                     <strong className="text-amber-800 block text-[7px] uppercase font-black mb-0.5">Dossier Remark Details</strong>
-                    <p className="font-black text-amber-950 font-sans text-[9.5px] leading-tight">
+                    <p className="font-black text-amber-950 font-sans text-[9.5px] leading-tight whitespace-pre-line">
                       {currentRemarks[pp] || bio.remarks || 'No special remarks registered.'}
                     </p>
                   </div>
@@ -3922,12 +4181,13 @@ export const IndividualSearch = ({
                         <th className="p-0.5 border border-gray-400 text-center w-6">#</th>
                         <th className="p-0.5 border border-gray-400">Timestamp</th>
                         <th className="p-0.5 border border-gray-400 text-center w-10">Dir</th>
-                        <th className="p-0.5 border border-gray-400">Visa & Stay Schedule</th>
-                        <th className="p-0.5 border border-gray-400">Stay Address</th>
+                        <th className="p-0.5 border border-gray-400">Visa, No. & Stay Schedule</th>
+                        <th className="p-0.5 border border-gray-400">Stay Address & Route</th>
+                        <th className="p-0.5 border border-gray-400">Officer</th>
                       </tr>
                     </thead>
                     <tbody>
-                      {personLogs.slice(0, 4).map((log, lIdx) => (
+                      {personLogs.slice(0, 5).map((log, lIdx) => (
                         <tr key={log.id ? `${log.id}-${lIdx}` : `log-${lIdx}`} className="border-b border-gray-300">
                           <td className="p-0.5 border border-gray-400 text-center font-bold">{lIdx + 1}</td>
                           <td className="p-0.5 border border-gray-400 font-mono text-[7px]">{log.timestamp}</td>
@@ -3935,51 +4195,31 @@ export const IndividualSearch = ({
                             <span className={log.mode === 'IN' ? 'text-emerald-700' : 'text-orange-700'}>{log.mode}</span>
                           </td>
                           <td className="p-0.5 border border-gray-400 leading-none">
-                            <div className="font-bold">{log.visaType}</div>
+                            <div className="font-bold">{log.visaType || '-'} ({log.visaNumber || (log as any).visaNo || '-'})</div>
                             {log.stayFrom && <div className="text-[6.5px] text-gray-500 font-mono mt-0.5">{log.stayFrom} to {log.stayTo}</div>}
                           </td>
-                          <td className="p-0.5 border border-gray-400 font-bold truncate max-w-[180px]">{log.address || '-'}</td>
+                          <td className="p-0.5 border border-gray-400 font-bold max-w-[160px]">
+                            <div className="truncate">{log.address || '-'}</div>
+                            {(log.vehicleInfo || log.arrivedFrom || log.departedTo) && (
+                              <div className="text-[6.5px] font-mono text-gray-500 font-normal">
+                                {log.vehicleInfo || '-'} ({log.arrivedFrom || '-'} ➔ {log.departedTo || '-'})
+                              </div>
+                            )}
+                          </td>
+                          <td className="p-0.5 border border-gray-400 text-[7px] text-gray-600">
+                            {`${log.officialTitle || ''} ${log.officialName || ''}`.trim() || 'System'}
+                          </td>
                         </tr>
                       ))}
                       {personLogs.length === 0 && (
                         <tr>
-                          <td colSpan={5} className="p-1 border border-gray-400 text-center text-slate-400 italic">No logs found</td>
+                          <td colSpan={6} className="p-1 border border-gray-400 text-center text-slate-400 italic">No logs found</td>
                         </tr>
                       )}
                     </tbody>
                   </table>
                 </div>
 
-                {/* Physical check logs */}
-                {personCheckingHistory.length > 0 && (
-                  <div className="space-y-1.5 mb-4">
-                    <h4 className="text-[7.5px] font-black uppercase text-slate-500 tracking-wider border-b pb-0.5">Physical Verification annals</h4>
-                    <table className="w-full text-left text-[8px] border border-gray-400 border-collapse table-auto">
-                      <thead>
-                        <tr className="bg-slate-100 uppercase text-[7px] font-black">
-                          <th className="p-0.5 border border-gray-400 text-center w-6">#</th>
-                          <th className="p-0.5 border border-gray-400">Check Date</th>
-                          <th className="p-0.5 border border-gray-400">Status</th>
-                          <th className="p-0.5 border border-gray-400">Residence Address</th>
-                          <th className="p-0.5 border border-gray-400">Verifier</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {personCheckingHistory.slice(0, 3).map((ch, cIdx) => (
-                          <tr key={cIdx} className="border-b border-gray-300">
-                            <td className="p-0.5 border border-gray-400 text-center font-bold">{cIdx + 1}</td>
-                            <td className="p-0.5 border border-gray-400 font-mono text-[7px]">{ch.checkDate}</td>
-                            <td className="p-0.5 border border-gray-400 font-black text-[7px]">
-                              <span className={ch.status?.includes('NOT') ? 'text-rose-700' : 'text-emerald-700'}>{ch.status}</span>
-                            </td>
-                            <td className="p-0.5 border border-gray-400 font-bold truncate max-w-[180px]">{ch.confirmedAddress || '-'}</td>
-                            <td className="p-0.5 border border-gray-400 font-bold text-gray-600 text-[7px]">{ch.officerName || 'Officer'}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
               </div>
 
               <div>
@@ -3987,8 +4227,9 @@ export const IndividualSearch = ({
                 <div className="grid grid-cols-2 gap-4 px-2 mt-4 border-t pt-3">
                   <div className="text-center space-y-6">
                     <p className="text-[8px] font-black uppercase text-slate-500">Prepared & Authenticated By</p>
-                    <div className="text-[8px] font-bold text-slate-800 border-t pt-1 border-slate-300">
-                      Investigation Analyst Officer
+                    <div className="text-[8px] font-black text-slate-900 border-t pt-1 border-slate-300">
+                      {printedOfficerName}
+                      <span className="block text-[7px] font-bold text-slate-500">{printedOfficerRole}</span>
                     </div>
                   </div>
                   
@@ -4002,13 +4243,18 @@ export const IndividualSearch = ({
 
                 {/* Page Footer */}
                 <div className="mt-6 pt-3 border-t border-dashed border-gray-300 text-center text-[8px] text-gray-400">
-                  Myeik Immigration Enforcement Unit • Intelligence Group Investigation dossier • Page {pageNum} of {selectedPassports.length > 1 ? selectedPassports.length + 1 : 1}
+                  Myeik Immigration Enforcement Unit • Intelligence Group Investigation dossier • Printed Officer: {printedOfficerName} • Page {pageNum} of {selectedPassports.length > 1 ? selectedPassports.length + 1 : 1}
                 </div>
               </div>
             </div>
           );
         })}
       </div>
+      <IosPwaPrintFallbackModal
+        state={iosPrintFallback}
+        onClose={() => setIosPrintFallback(prev => ({ ...prev, open: false }))}
+        showToast={showToast}
+      />
     </div>
   );
 };

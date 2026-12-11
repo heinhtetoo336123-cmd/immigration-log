@@ -1,33 +1,5 @@
 export type Mode = 'IN' | 'OUT';
 
-export type PermitStatus = 'နေထိုင်ခွင့်ကျထားသောသူ' | 'နေထိုင်ခွင့် မလျှောက်ထားသေးသူ';
-
-export const normalizePermitStatus = (status?: string | null): PermitStatus | '' => {
-  if (!status) return '';
-  const s = String(status).trim();
-  if (
-    s === 'နေထိုင်ခွင့်ကျထားသောသူ' ||
-    s === 'STAY PERMITTED' ||
-    s === 'STILL PERMITTED' ||
-    s === 'STILL CONFIRMED' ||
-    s === 'CONFIRMED' ||
-    s.toLowerCase().includes('ကျထား')
-  ) {
-    return 'နေထိုင်ခွင့်ကျထားသောသူ';
-  }
-  if (
-    s === 'နေထိုင်ခွင့် မလျှောက်ထားသေးသူ' ||
-    s === 'STAY NOT PERMITTED' ||
-    s === 'STILL NOT PERMITTED YET' ||
-    s === 'NOT PERMITTED' ||
-    s.toLowerCase().includes('မလျှောက်') ||
-    s.toLowerCase().includes('မလျောက်')
-  ) {
-    return 'နေထိုင်ခွင့် မလျှောက်ထားသေးသူ';
-  }
-  return s as PermitStatus;
-};
-
 export interface ImmRecord {
   id: number;
   timestamp: string;
@@ -55,8 +27,6 @@ export interface ImmRecord {
   officialName?: string;
   officialTitle?: string;
   remarks?: string;
-  stillPermittedStatus?: PermitStatus | string;
-  permittedBy?: string;
   previousPassport?: string;
   dualPassportRemarks?: string;
   linkedPassports?: string[];
@@ -75,7 +45,7 @@ export interface ImmRecord {
 export interface MasterItem {
   id: number;
   name: string;
-  type: 'Nationality' | 'Visa' | 'Stay' | 'Vehicle' | 'Agent' | 'Contact' | 'Official' | 'Title' | 'Reporter' | 'Phone' | 'PermitDescription' | 'Purpose';
+  type: 'Nationality' | 'Visa' | 'Stay' | 'Vehicle' | 'Agent' | 'Contact' | 'Official' | 'Title' | 'Reporter' | 'Phone' | 'Purpose';
   linkedValue?: string;
   updatedAt?: string;
   syncStatus?: 'pending_sync' | 'upload_failed' | 'synced';
@@ -217,8 +187,6 @@ export interface MovementData {
   linkedPassports?: string[];
   stayDescription?: string;
   purposeOfVisit?: string;
-  stillPermittedStatus?: string;
-  permittedBy?: string;
   remarks?: string;
   isStillIn?: boolean;
 }

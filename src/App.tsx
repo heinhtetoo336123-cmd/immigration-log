@@ -85,9 +85,7 @@ import {
   MovementData,
   VehicleSummary,
   DossierRecord,
-  WatchListRecord,
-  PermitStatus,
-  normalizePermitStatus
+  WatchListRecord
 } from './types';
 import { DobNumpadInput } from './components/DobNumpadInput';
 import { StayPeriodInput } from './components/StayPeriodInput';
@@ -99,6 +97,8 @@ import { ActivityLogView } from './components/ActivityLogView';
 import { DeleteConfirmationModal } from './components/DeleteConfirmationModal';
 import { ConflictResolverModal } from './components/ConflictResolverModal';
 import { RecycleBinView } from './components/RecycleBinView';
+import { IosPwaPrintFallbackModal } from './components/IosPwaPrintFallbackModal';
+import { triggerSynchronousPrint, IosFallbackState } from './lib/printUtils';
 import { logActivity } from './utils/activityLogger';
 import { miniDB } from './db';
 
@@ -880,19 +880,6 @@ const StillInAnalytics = ({
     return Object.values(report).sort((a, b) => b.total - a.total);
   }, [filteredRecords]);
 
-  const updateStatusInRecords = (id: number, status: PermitStatus | '', permittedBy: string) => {
-    const recordToUpdate = records.find(r => r.id === id);
-    if (recordToUpdate) {
-      const passport = recordToUpdate.passport.toUpperCase();
-      setRecords((prev: ImmRecord[]) => prev.map(r => r.passport.toUpperCase() === passport ? { ...r, stillPermittedStatus: status, permittedBy, syncStatus: 'pending_sync', updatedAt: new Date().toISOString() } : r));
-      setTempRecords((prev: ImmRecord[]) => prev.map(r => r.passport.toUpperCase() === passport ? { ...r, stillPermittedStatus: status, permittedBy, syncStatus: 'pending_sync', updatedAt: new Date().toISOString() } : r));
-    } else {
-      setRecords((prev: ImmRecord[]) => prev.map(r => r.id === id ? { ...r, stillPermittedStatus: status, permittedBy, syncStatus: 'pending_sync', updatedAt: new Date().toISOString() } : r));
-      setTempRecords((prev: ImmRecord[]) => prev.map(r => r.id === id ? { ...r, stillPermittedStatus: status, permittedBy, syncStatus: 'pending_sync', updatedAt: new Date().toISOString() } : r));
-    }
-    showToast("Permit Status updated!");
-  };
-
   // EXPORT UTILITIES:
   // 1. Excel Export (Detailed Current Still-In list matching selected filters)
   const exportStillInExcel = () => {
@@ -925,8 +912,6 @@ const StillInAnalytics = ({
         "Agent Contact": latest?.contactDetails || '',
         "Vehicle Info": m.vInfo,
         "Arrival Log Date/Time": latest?.timestamp || m.in,
-        "Stay Permit Status": latest?.stillPermittedStatus || 'N/A',
-        "Stay Permit Description": latest?.permittedBy || 'N/A',
         "Verified Officer Name": latest?.officialName || '',
         "Verified Officer Title": latest?.officialTitle || '',
         "Log Type": latest?.logType || 'FFE',
@@ -1525,8 +1510,8 @@ const StillInAnalytics = ({
           <motion.div initial={{ y: 20, opacity: 0 }} animate={{ y: 0, opacity: 1 }} className="card shadow-md border border-gray-100 no-print p-4 sm:p-6">
              <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-3 sm:gap-4 mb-4 sm:mb-6">
                <div>
-                 <h3 className="text-base sm:text-lg font-black text-slate-900 uppercase">Still In Record Permission Statuses (ခွင့်ပြုချက် စာရင်း)</h3>
-                 <p className="text-[11px] sm:text-xs text-slate-500 font-bold">Inspect, verify, and switch (STILL PERMITTED) / (STILL NOT PERMITTED YET) statuses</p>
+                 <h3 className="text-base sm:text-lg font-black text-slate-900 uppercase">Still In Record Registry (လက်ရှိနေထိုင်သူ စာရင်း)</h3>
+                 <p className="text-[11px] sm:text-xs text-slate-500 font-bold">Inspect and export currently staying inbound visitor records</p>
                </div>
                
                <div className="flex flex-col sm:flex-row flex-wrap items-stretch sm:items-center gap-2 sm:gap-2.5 w-full lg:w-auto">
@@ -1573,10 +1558,6 @@ const StillInAnalytics = ({
                      .sort((a,b) => parseTimestamp(b.timestamp) - parseTimestamp(a.timestamp));
                    const latest = personRecords[0];
 
-                   const rawStatus = latest?.stillPermittedStatus || '';
-                   const currentStatus = rawStatus === 'STILL PERMITTED' ? 'STAY PERMITTED' : (rawStatus === 'STILL NOT PERMITTED YET' ? 'STAY NOT PERMITTED' : rawStatus);
-                   const currentPermittedBy = latest?.permittedBy || '';
-
                    return (
                      <div key={idx} className="p-3.5 bg-slate-50/80 border border-slate-200/80 rounded-2xl space-y-2.5 text-xs">
                        <div className="flex justify-between items-start gap-2">
@@ -1594,42 +1575,6 @@ const StillInAnalytics = ({
                          <div><span className="font-bold text-slate-400 uppercase text-[9px]">Stay Period:</span> <span className="font-bold text-indigo-700">{m.start} to {m.end}</span> <span className="font-mono text-slate-400">({m.allowed} Days / {getLiveRemainingDays(m.end)})</span></div>
                          <div><span className="font-bold text-slate-400 uppercase text-[9px]">Last Log:</span> <span className="font-mono font-bold text-slate-700">{latest?.timestamp || m.in}</span></div>
                        </div>
-
-                       <div className="p-2 bg-white border border-slate-200 rounded-xl space-y-2">
-                         <label className="text-[9px] font-black uppercase text-slate-400 block">Permit Status:</label>
-                         <select
-                           value={currentStatus}
-                           onChange={(e) => {
-                             const newStatus = e.target.value as any;
-                             if (latest) {
-                               updateStatusInRecords(latest.id, newStatus, currentPermittedBy);
-                             }
-                           }}
-                           className={`w-full text-xs bg-white border border-slate-200 rounded-lg p-2 font-black uppercase focus:outline-none ${
-                             currentStatus === "STAY PERMITTED" 
-                               ? "text-emerald-700 border-emerald-300 bg-emerald-50/20" 
-                               : currentStatus === "STAY NOT PERMITTED"
-                               ? "text-red-700 border-red-300 bg-red-50/20"
-                               : "text-slate-700"
-                           }`}
-                         >
-                           <option value="">-- Choose Status --</option>
-                           <option value="STAY PERMITTED">STAY PERMITTED (ခွင့်ပြုထားဆဲ)</option>
-                           <option value="STAY NOT PERMITTED">STAY NOT PERMITTED (ခွင့်မပြုသေးပါ)</option>
-                         </select>
-
-                         {currentStatus === "နေထိုင်ခွင့် မလျှောက်ထားသေးသူ" && latest && (
-                           <input
-                             type="text"
-                             value={currentPermittedBy}
-                             onChange={(e) => {
-                               updateStatusInRecords(latest.id, currentStatus, e.target.value);
-                             }}
-                             className="text-xs w-full border border-red-200 focus:border-red-500 rounded-lg p-2 font-bold text-red-800 bg-white"
-                             placeholder="Not permitted reason..."
-                           />
-                         )}
-                       </div>
                      </div>
                    );
                  })}
@@ -1645,7 +1590,6 @@ const StillInAnalytics = ({
                      <th className="p-3">Stay Location</th>
                      <th className="p-3">Stay Period</th>
                      <th className="p-3">Last Log Date</th>
-                     <th className="p-3">Permit Status & Permitted By</th>
                    </tr>
                  </thead>
                  <tbody className="divide-y divide-slate-100 bg-white">
@@ -1655,10 +1599,6 @@ const StillInAnalytics = ({
                        const personRecords = records.filter(r => r.passport.toUpperCase() === m.p.toUpperCase())
                          .sort((a,b) => parseTimestamp(b.timestamp) - parseTimestamp(a.timestamp));
                        const latest = personRecords[0];
-
-                       const rawStatus = latest?.stillPermittedStatus || '';
-                       const currentStatus = rawStatus === 'STILL PERMITTED' ? 'STAY PERMITTED' : (rawStatus === 'STILL NOT PERMITTED YET' ? 'STAY NOT PERMITTED' : rawStatus);
-                       const currentPermittedBy = latest?.permittedBy || '';
 
                        return (
                          <tr key={idx} className="hover:bg-slate-50/50 transition-colors">
@@ -1676,42 +1616,6 @@ const StillInAnalytics = ({
                            </td>
                            <td className="p-3 font-mono text-[10px] font-bold text-slate-650">
                              {latest?.timestamp || m.in}
-                           </td>
-                           <td className="p-3">
-                             <div className="flex flex-col gap-1.5 p-1.5 bg-slate-50 border border-slate-200/60 rounded-xl w-fit">
-                               <select
-                                 value={currentStatus}
-                                 onChange={(e) => {
-                                   const newStatus = e.target.value as any;
-                                   if (latest) {
-                                     updateStatusInRecords(latest.id, newStatus, currentPermittedBy);
-                                   }
-                                 }}
-                                 className={`text-[10px] bg-white border border-slate-200 rounded-lg p-1.5 font-black uppercase focus:outline-none ${
-                                    currentStatus === "STAY PERMITTED" 
-                                      ? "text-emerald-700 border-emerald-300 bg-emerald-50/20" 
-                                      : currentStatus === "STAY NOT PERMITTED"
-                                      ? "text-red-700 border-red-300 bg-red-50/20"
-                                      : "text-slate-700"
-                                  }`}
-                                >
-                                 <option value="">-- Choose Status --</option>
-                                 <option value="STAY PERMITTED">STAY PERMITTED (ခွင့်ပြုထားဆဲ)</option>
-                                 <option value="STAY NOT PERMITTED">STAY NOT PERMITTED (ခွင့်မပြုသေးပါ)</option>
-                               </select>
-
-                               {currentStatus === "နေထိုင်ခွင့် မလျှောက်ထားသေးသူ" && latest && (
-                                 <input
-                                   type="text"
-                                   value={currentPermittedBy}
-                                   onChange={(e) => {
-                                     updateStatusInRecords(latest.id, currentStatus, e.target.value);
-                                   }}
-                                   className="text-[10px] w-full border border-red-200 focus:border-red-500 rounded-lg p-1.5 font-bold text-red-800 bg-white mt-1"
-                                   placeholder="Not permitted reason..."
-                                 />
-                               )}
-                             </div>
                            </td>
                          </tr>
                        );
@@ -3314,6 +3218,14 @@ const TelegraphTables = ({
   const [telegraphTitle, setTelegraphTitle] = useState(() => localStorage.getItem('tt_telegraphTitle') || "လေယာဉ် ရောက်ရှိ/ထွက်ခွါမှု တင်ပြခြင်း");
   const [activeSubTab, setActiveSubTab] = useState<'ALL' | 'TELEGRAPH' | 'FOREIGNER_IN' | 'FOREIGNER_OUT' | 'COMPANY_RESIDENTS' | 'OTHER_RESIDENTS' | 'ADDRESS_SUMMARY'>('ALL');
   const [viberModalData, setViberModalData] = useState<{ open: boolean; message: string; flight?: string }>({ open: false, message: '' });
+  const [iosPrintFallback, setIosPrintFallback] = useState<IosFallbackState>({
+    open: false,
+    title: '',
+    filename: '',
+    isGenerating: false,
+    pdfBlob: null,
+    error: null
+  });
 
   const telegraphRef = React.useRef<HTMLDivElement>(null);
   const inwardRef = React.useRef<HTMLDivElement>(null);
@@ -3462,29 +3374,54 @@ const TelegraphTables = ({
   };
 
   const triggerDirectPrint = (element: HTMLElement | null, isLandscape: boolean = false) => {
-    if (!element) {
-      showToast("Print target element not found");
-      return;
-    }
-    let printArea = document.getElementById('temp-print-area');
-    if (!printArea) {
-      printArea = document.createElement('div');
-      printArea.id = 'temp-print-area';
-      document.body.appendChild(printArea);
-    }
-    printArea.innerHTML = '';
+    const labelMap: Record<string, string> = {
+      ALL: 'Telegraph Report',
+      TELEGRAPH: 'Telegraph Report',
+      FOREIGNER_IN: 'Foreigner Inward Report',
+      FOREIGNER_OUT: 'Foreigner Outward Report',
+      COMPANY_RESIDENTS: 'Company Residents Report',
+      OTHER_RESIDENTS: 'Other Residents Report',
+      ADDRESS_SUMMARY: 'Address Summary Report'
+    };
+    const reportTitle = `${labelMap[activeSubTab] || 'T&T Report'} (${selectedDate})`;
+    const safeFilePrefix = (labelMap[activeSubTab] || 'TT_Report').replace(/\s+/g, '_');
 
-    const styleEl = document.createElement('style');
-    styleEl.innerHTML = `@media print { @page { size: A4 ${isLandscape ? 'landscape' : 'portrait'}; margin: 0.5in; } }`;
-
-    const clone = element.cloneNode(true) as HTMLElement;
-    clone.style.display = 'block';
-    clone.style.visibility = 'visible';
-
-    printArea.appendChild(styleEl);
-    printArea.appendChild(clone);
-
-    window.print();
+    triggerSynchronousPrint({
+      element,
+      isLandscape,
+      pageMargin: '0.45in',
+      sourceTag: 'telegraphTables',
+      title: reportTitle,
+      filename: `${safeFilePrefix}_${selectedDate}.pdf`,
+      onMissingElement: () => showToast("Print target element not found"),
+      onFallbackStart: ({ title, filename }) => {
+        setIosPrintFallback({
+          open: true,
+          title,
+          filename,
+          isGenerating: true,
+          pdfBlob: null,
+          error: null
+        });
+      },
+      onFallbackSuccess: (blob, { title, filename }) => {
+        setIosPrintFallback({
+          open: true,
+          title,
+          filename,
+          isGenerating: false,
+          pdfBlob: blob,
+          error: null
+        });
+      },
+      onFallbackError: () => {
+        setIosPrintFallback(prev => ({
+          ...prev,
+          isGenerating: false,
+          error: 'PDF ပြင်ဆင်ရာတွင် အမှားအယွင်းရှိပါသည်။'
+        }));
+      }
+    });
   };
 
   const exportElementToPhoto = async (targetRef: React.RefObject<HTMLDivElement>, filename: string) => {
@@ -5301,6 +5238,11 @@ const TelegraphTables = ({
           </AutoFitSheetWrapper>
         </div>
       </div>
+      <IosPwaPrintFallbackModal
+        state={iosPrintFallback}
+        onClose={() => setIosPrintFallback(prev => ({ ...prev, open: false }))}
+        showToast={showToast}
+      />
     </div>
   );
 };
@@ -7183,9 +7125,6 @@ export default function App() {
     const [activePrintPreview, setActivePrintPreview] = useState<{
       title: string;
       type:
-        | 'CO_LTD_PENDING'
-        | 'OTHERS_PENDING'
-        | 'CHECKED_HISTORY'
         | 'DAILY_REPORT'
         | 'STILL_IN_ANALYTICS'
         | 'DOSSIER'
@@ -7310,9 +7249,7 @@ export default function App() {
     broughtBy: '',
     contactDetails: '',
     officialName: '',
-    officialTitle: '',
-    stillPermittedStatus: '',
-    permittedBy: ''
+    officialTitle: ''
   });
 
   // Load Initial Data from IndexedDB (merged with LocalStorage for fail-safe persistence)
@@ -7657,8 +7594,6 @@ export default function App() {
           .sort((a, b) => getRecordTime(b) - getRecordTime(a))
           .find(r => r && r.passport && typeof r.passport === 'string' && r.passport.toUpperCase() === pp);
         const invRemark = getLatestVerificationRemark(pp, dossierHistory, allPool);
-        const permitStatus = exactMatch?.stillPermittedStatus || '';
-        const permitBy = exactMatch?.permittedBy || '';
 
         if (exactMatch || (invRemark && invRemark !== '-')) {
           setFormData(prev => {
@@ -7683,8 +7618,6 @@ export default function App() {
               stayFrom: exactMatch?.stayFrom || prev.stayFrom || '',
               stayTo: exactMatch?.stayTo || prev.stayTo || '',
               totalDays: exactMatch?.totalDays != null ? String(exactMatch.totalDays) : (prev.totalDays || ''),
-              stillPermittedStatus: permitStatus as any,
-              permittedBy: permitBy,
               remarks: prev.remarks || (invRemark !== '-' ? invRemark : ''),
               arrivedFrom: prev.arrivedFrom || (currentMode === 'OUT' ? 'MGZ' : (exactMatch?.arrivedFrom || '')),
               departedTo: prev.departedTo || (currentMode === 'IN' ? 'MGZ' : (exactMatch?.departedTo || '')),
@@ -7717,8 +7650,6 @@ export default function App() {
         const stayDesc = latestRecStay?.stayDescription || latestMasterStay?.linkedValue || r.stayDescription || '';
         
         const invRemark = getLatestVerificationRemark(pp, dossierHistory, records);
-        const permitStatus = r.stillPermittedStatus || '';
-        const permitBy = r.permittedBy || '';
 
         return {
           ...r,
@@ -7739,8 +7670,6 @@ export default function App() {
           contactDetails: r.contactDetails || prev.contactDetails || '',
           arrivedFrom: currentMode === 'OUT' ? 'MGZ' : (r.arrivedFrom === 'MGZ' ? '' : (r.arrivedFrom || '')),
           departedTo: currentMode === 'IN' ? 'MGZ' : (r.departedTo === 'MGZ' ? '' : (r.departedTo || '')),
-          stillPermittedStatus: permitStatus as any,
-          permittedBy: permitBy,
           remarks: r.remarks || (invRemark !== '-' ? invRemark : prev.remarks || ''),
           officialName: prev.officialName || '',
           officialTitle: prev.officialTitle || '',
@@ -7798,8 +7727,6 @@ export default function App() {
         const stayDesc = latestRecStay?.stayDescription || latestMasterStay?.linkedValue || r.stayDescription || '';
 
         const invRemark = getLatestVerificationRemark(pp, dossierHistory, records);
-        const permitStatus = r.stillPermittedStatus || '';
-        const permitBy = r.permittedBy || '';
 
         return {
           ...r,
@@ -7820,8 +7747,6 @@ export default function App() {
           contactDetails: r.contactDetails || prev.contactDetails || '',
           arrivedFrom: currentMode === 'OUT' ? 'MGZ' : (r.arrivedFrom === 'MGZ' ? '' : (r.arrivedFrom || '')),
           departedTo: currentMode === 'IN' ? 'MGZ' : (r.departedTo === 'MGZ' ? '' : (r.departedTo || '')),
-          stillPermittedStatus: permitStatus as any,
-          permittedBy: permitBy,
           remarks: r.remarks || (invRemark !== '-' ? invRemark : prev.remarks || ''),
           officialName: prev.officialName || '',
           officialTitle: prev.officialTitle || '',
@@ -8198,9 +8123,7 @@ export default function App() {
       officialName: prev.officialName,
       officialTitle: prev.officialTitle,
       vehicleInfo: prev.vehicleInfo,
-      formC: undefined, // Ensure formC is cleared
-      stillPermittedStatus: '',
-      permittedBy: ''
+      formC: undefined // Ensure formC is cleared
     }));
     setEditTarget(null);
   };
@@ -9240,7 +9163,7 @@ export default function App() {
             <datalist id="vehicleList">{(masterData || []).filter(m => m && m.type === 'Vehicle' && m.name).map((m, idx) => <option key={m.id ? `${m.id}-${idx}` : `${m.name}-${idx}`} value={m.name} />)}</datalist>
             <datalist id="locationList">{(masterData || []).filter(m => m && m.type === 'Stay' && m.name).map((m, idx) => <option key={m.id ? `${m.id}-${idx}` : `${m.name}-${idx}`} value={m.name} />)}</datalist>
             <datalist id="purposeList">
-              {(masterData || []).filter(m => m && (m.type === 'Purpose' || m.type === 'PermitDescription') && m.name).map((m, idx) => <option key={m.id ? `${m.id}-${idx}` : `purp-${idx}`} value={m.name} />)}
+              {(masterData || []).filter(m => m && m.type === 'Purpose' && m.name).map((m, idx) => <option key={m.id ? `${m.id}-${idx}` : `purp-${idx}`} value={m.name} />)}
               <option value="အလည်အပတ်" />
               <option value="Sightseeing" />
               <option value="Tourism" />
@@ -9411,7 +9334,6 @@ export default function App() {
             <datalist id="contactList">{(masterData || []).filter(m => m && m.type === 'Contact' && m.name).map((m, idx) => <option key={m.id ? `${m.id}-${idx}` : `${m.name}-${idx}`} value={m.name} />)}</datalist>
             <datalist id="ffeOfficialList">{(masterData || []).filter(m => m && m.type === 'Official' && m.name).map((m, idx) => <option key={m.id ? `${m.id}-${idx}` : `${m.name}-${idx}`} value={m.name} />)}</datalist>
             <datalist id="ffeTitleList">{(masterData || []).filter(m => m && m.type === 'Title' && m.name).map((m, idx) => <option key={m.id ? `${m.id}-${idx}` : `${m.name}-${idx}`} value={m.name} />)}</datalist>
-            <datalist id="permitDescriptionList">{(masterData || []).filter(m => m && m.type === 'PermitDescription' && m.name).map((m, idx) => <option key={m.id ? `${m.id}-${idx}` : `${m.name}-${idx}`} value={m.name} />)}</datalist>
             
             <div>
               <label className="input-label text-emerald-800 font-black">Bring Up By (ခေါ်ဆောင်လာသူ)</label>
@@ -10989,10 +10911,6 @@ export default function App() {
             text += `Nationality: ${bio.nationality || '-'}\n`;
             text += `Gender: ${bio.gender === 'M' ? 'Male' : 'Female'}\n`;
             text += `Latest Address: ${bio.address || '-'}\n`;
-            text += `Permit Status: ${bio.stillPermittedStatus || 'N/A'}\n`;
-            if (bio.stillPermittedStatus === 'STAY PERMITTED' || bio.stillPermittedStatus === 'STILL PERMITTED') {
-              text += `Permitted By: ${bio.permittedBy || '-'}\n`;
-            }
             text += `\n------------------ MOVEMENT HISTORY ------------------\n`;
             matchingLogs.forEach((r, idx) => {
               text += `\n[Log #${idx + 1}] | Time: ${r.timestamp} | Mode: ${r.mode}\n`;
@@ -11003,9 +10921,6 @@ export default function App() {
               text += `  - Route: ${r.arrivedFrom || '-'} --> ${r.departedTo || '-'}\n`;
               text += `  - Sponsoring Agent: ${r.broughtBy || '-'} (${r.contactDetails || '-'})\n`;
               text += `  - Registered By: ${r.officialTitle || ''} ${r.officialName || ''}\n`;
-              if (r.stillPermittedStatus) {
-                text += `  - Registration Permit: ${r.stillPermittedStatus} ${r.permittedBy ? `(By: ${r.permittedBy})` : ''}\n`;
-              }
               if (r.remarks) {
                 text += `  - Remarks: ${r.remarks}\n`;
               }
@@ -11398,7 +11313,6 @@ export default function App() {
                         <th className="p-1.5 border border-gray-400 text-center">#</th>
                         <th className="p-1.5 border border-gray-400">Timestamp</th>
                         <th className="p-1.5 border border-gray-400">Physical Stay Direction / Address</th>
-                        <th className="p-1.5 border border-gray-400">Verification Status</th>
                         <th className="p-1.5 border border-gray-400">Officer Stamp</th>
                       </tr>
                     </thead>
@@ -11414,95 +11328,11 @@ export default function App() {
                             <span className="font-bold text-gray-800">{r.address}</span>
                             {r.stayDescription && <div className="text-[8px] text-gray-500 italic mt-0.5">🏡 Detail: {r.stayDescription}</div>}
                           </td>
-                          <td className="p-1.5 border border-gray-400">
-                            <span className="font-black uppercase text-[#1a202c]">{r.stillPermittedStatus || 'REGISTERED'}</span>
-                            {r.permittedBy && <div className="text-[7.5px] text-purple-700 mt-0.5 font-bold">Desc: {r.permittedBy}</div>}
-                          </td>
                           <td className="p-1.5 border border-gray-400 font-mono text-[8px] text-gray-500">
                             {r.officialName || '-'} ({r.officialTitle || 'Officer'})
                           </td>
                         </tr>
                       ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-
-              {(activePrintPreview.type === 'CO_LTD_PENDING' || activePrintPreview.type === 'OTHERS_PENDING' || activePrintPreview.type === 'CHECKED_HISTORY') && (
-                <div>
-                  <table className="w-full text-left text-[9px] border border-gray-400 border-collapse table-auto">
-                    <thead>
-                      <tr className="bg-gray-100 uppercase text-[8px] font-black">
-                        <th className="p-1.5 border border-gray-400 text-center">#</th>
-                        <th className="p-1.5 border border-gray-400">Passport & Guest Name</th>
-                        <th className="p-1.5 border border-gray-400">Nationality</th>
-                        {activePrintPreview.type === 'CHECKED_HISTORY' ? (
-                          <>
-                            <th className="p-1.5 border border-gray-400">Confirmed Stay Address & Detail Description</th>
-                            <th className="p-1.5 border border-gray-400 text-center">Status</th>
-                            <th className="p-1.5 border border-gray-400">Officer details</th>
-                          </>
-                        ) : (
-                          <>
-                            <th className="p-1.5 border border-gray-400">Expected Stay Address & Detail Description</th>
-                            <th className="p-1.5 border border-gray-400">Stay Schedule</th>
-                            <th className="p-1.5 border border-gray-400 min-w-[120px]">Verification Signature Box</th>
-                          </>
-                        )}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activePrintPreview.data.map((h: any, idx: number) => {
-                        const isHist = h.status !== undefined;
-                        const pNo = h.passport || h.p || '';
-                        const name = h.fullname || h.n || '';
-                        const nat = h.nationality || h.nat || '';
-                        const address = h.confirmedAddress || h.loc || '';
-                        const addressDesc = h.confirmedStayDescription || (masterData.find(m => m.type === 'Stay' && m.name.toLowerCase() === (h.loc || '').toLowerCase())?.linkedValue || h.stayDescription);
-
-                        return (
-                          <tr key={idx} className="border-b border-gray-300 align-top">
-                            <td className="p-1.5 border border-gray-450 text-center font-bold">{idx + 1}</td>
-                            <td className="p-1.5 border border-gray-450 leading-tight">
-                              <div className="font-extrabold font-mono uppercase text-[#2C6CB0]">{pNo}</div>
-                              <div className="font-bold text-gray-800 uppercase mt-0.5">{name}</div>
-                            </td>
-                            <td className="p-1.5 border border-gray-455 font-black uppercase text-gray-700">{nat}</td>
-                            
-                            {isHist ? (
-                              <>
-                                <td className="p-1.5 border border-gray-450 leading-tight">
-                                  <div className="font-extrabold text-gray-900">{address}</div>
-                                  {addressDesc && <div className="text-[8px] text-gray-500 italic mt-0.5">🏡 Detail: {addressDesc}</div>}
-                                </td>
-                                <td className="p-1.5 border border-gray-450 text-center">
-                                  <span className="font-black uppercase text-emerald-800 bg-emerald-50 border border-emerald-300 rounded px-1.5 py-0.5 text-[8px]">{h.status}</span>
-                                </td>
-                                <td className="p-1.5 border border-gray-450 font-mono text-[8px] leading-tight text-gray-600">
-                                  <div>{h.officerTitle || 'Officer'} {h.officerName || 'System'}</div>
-                                  <div className="text-[7px] text-slate-400 mt-0.5">{h.checkDate}</div>
-                                </td>
-                              </>
-                            ) : (
-                              <>
-                                <td className="p-1.5 border border-gray-455 leading-tight">
-                                  <div className="font-extrabold text-gray-900">{address}</div>
-                                  {addressDesc && <div className="text-[8px] text-gray-500 italic mt-0.5">🏡 Detail: {addressDesc}</div>}
-                                </td>
-                                <td className="p-1.5 border border-gray-455 leading-tight font-mono text-[9px]">
-                                  <div>{h.start} to {h.end}</div>
-                                  <div className="text-[8px] text-slate-400 mt-1 uppercase">Rem: {getLiveRemainingDays(h.end)} Days</div>
-                                </td>
-                                <td className="p-1.5 border border-gray-455 text-center bg-slate-50/50 min-w-[130px]">
-                                  <div className="h-10 border border-dashed border-slate-300 rounded mb-1 bg-white flex items-center justify-center">
-                                    <span className="text-[6.5px] text-slate-400">STAMP & SIGN</span>
-                                  </div>
-                                </td>
-                              </>
-                            )}
-                          </tr>
-                        );
-                      })}
                     </tbody>
                   </table>
                 </div>
@@ -12073,95 +11903,6 @@ export default function App() {
                   </div>
                 </div>
 
-              </div>
-            )}
-
-            {(activePrintPreview.type === 'CO_LTD_PENDING' || activePrintPreview.type === 'OTHERS_PENDING' || activePrintPreview.type === 'CHECKED_HISTORY') && (
-              <div>
-                <div className="text-center space-y-2 mb-8 border-b-2 border-black pb-4">
-                  <h1 className="text-md font-black uppercase text-gray-900">{activePrintPreview.title}</h1>
-                  <p className="text-[9px] text-gray-400 font-mono uppercase tracking-wide">
-                    PREVIEW DATE: {new Date().toLocaleString()} • STAY REGISTER UNIT
-                  </p>
-                </div>
-                
-                <table className="w-full text-left text-[10px] border border-gray-450 border-collapse table-auto">
-                  <thead>
-                    <tr className="bg-gray-100 uppercase text-[8px] font-black">
-                      <th className="p-1.5 border border-gray-450 text-center">#</th>
-                      <th className="p-1.5 border border-gray-450">Passport & Guest Name</th>
-                      <th className="p-1.5 border border-gray-450">Nationality</th>
-                      {activePrintPreview.type === 'CHECKED_HISTORY' ? (
-                        <>
-                          <th className="p-1.5 border border-gray-450">Confirmed Stay Address & Detail Description</th>
-                          <th className="p-1.5 border border-gray-450 text-center">Status</th>
-                          <th className="p-1.5 border border-gray-450">Officer details</th>
-                        </>
-                      ) : (
-                        <>
-                          <th className="p-1.5 border border-gray-450">Expected Stay Address & Detail Description</th>
-                          <th className="p-1.5 border border-gray-450">Stay Schedule</th>
-                          <th className="p-1.5 border border-gray-450 min-w-[120px]">Verification Signature Box</th>
-                        </>
-                      )}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {activePrintPreview.data.map((h: any, idx: number) => {
-                      const isHist = h.status !== undefined;
-                      const pNo = h.passport || h.p || '';
-                      const name = h.fullname || h.n || '';
-                      const nat = h.nationality || h.nat || '';
-                      const address = h.confirmedAddress || h.loc || '';
-                      const addressDesc = h.confirmedStayDescription || (masterData.find(m => m.type === 'Stay' && m.name.toLowerCase() === (h.loc || '').toLowerCase())?.linkedValue || h.stayDescription);
-
-                      return (
-                        <tr key={idx} className="border-b border-gray-350 align-top">
-                          <td className="p-1.5 border border-gray-450 text-center font-bold">{idx + 1}</td>
-                          <td className="p-1.5 border border-gray-450 leading-tight">
-                            <div className="font-extrabold font-mono uppercase text-[#2C6CB0]">{pNo}</div>
-                            <div className="font-bold text-gray-800 uppercase mt-0.5">{name}</div>
-                          </td>
-                          <td className="p-1.5 border border-gray-450 font-black uppercase text-gray-700">{nat}</td>
-                          
-                          {isHist ? (
-                            <>
-                              <td className="p-1.5 border border-gray-450 leading-tight">
-                                <div className="font-extrabold text-gray-900">{address}</div>
-                                {addressDesc && <div className="text-[8px] text-gray-500 italic mt-0.5">🏡 Detail: {addressDesc}</div>}
-                              </td>
-                              <td className="p-1.5 border border-gray-450 text-center">
-                                <span className="px-1.5 py-0.5 rounded text-[8px] bg-emerald-50 text-emerald-800 font-extrabold border border-emerald-100 uppercase">{h.status}</span>
-                                <div className="text-[8px] text-slate-400 font-mono mt-1">{h.checkDate}</div>
-                              </td>
-                              <td className="p-1.5 border border-gray-450 leading-tight text-[8px] text-slate-500 font-bold">
-                                <div>{h.officerName}</div>
-                                <div className="text-gray-400 uppercase text-[7px] font-black">{h.officerTitle}</div>
-                              </td>
-                            </>
-                          ) : (
-                            <>
-                              <td className="p-1.5 border border-gray-450 leading-tight">
-                                <div className="font-extrabold text-gray-900">{address}</div>
-                                {addressDesc && <div className="text-[8px] text-gray-500 italic mt-0.5">🏡 Detail: {addressDesc}</div>}
-                              </td>
-                              <td className="p-1.5 border border-gray-450 leading-tight font-mono text-[9px]">
-                                <div>{h.start} to {h.end}</div>
-                                <div className="text-[8px] text-slate-400 mt-1 uppercase">Rem: {getLiveRemainingDays(h.end)} Days</div>
-                              </td>
-                              <td className="p-1.5 border border-gray-450 text-center bg-slate-50/50 min-w-[130px]">
-                                <div className="h-14 flex items-center justify-center border border-dashed border-slate-300 rounded mb-1 bg-white shadow-inner">
-                                  <span className="text-[6.5px] text-slate-400/85 uppercase tracking-widest font-black font-mono">STAMP & SIGN BOX</span>
-                                </div>
-                                <span className="text-[7px] text-slate-500 uppercase tracking-wider font-extrabold">Verify Inspector Sign</span>
-                              </td>
-                            </>
-                          )}
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
               </div>
             )}
 
